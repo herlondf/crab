@@ -144,6 +144,41 @@ cliente só repassa.
 
 Total: umas 2 semanas de noites. A Fase 0 decide se o plano segue como está.
 
+## Depois do MVP
+
+Escolhidos para depois da Fase 5, nesta ordem.
+
+### 1. Som segue o foco
+
+O fone Bluetooth fica pareado no Windows. O Crab toca o áudio do Fedora nele pela rede.
+
+- Fedora: captura a saída pelo PipeWire (um sink virtual "Crab"), codifica em Opus e envia.
+- Windows: decodifica e toca pelo WASAPI no dispositivo padrão.
+- Atraso esperado: 40 a 80 ms. Serve para vídeo e música.
+- Microfone no caminho de volta (Windows para Fedora) fica numa segunda etapa. Só é preciso para
+  chamadas no Fedora.
+- Crates: `pipewire`, `opus`, `cpal` (lado Windows).
+- Tempo estimado: 1 semana de noites. Mais 3 noites para o microfone.
+
+### 2. Travar e destravar juntos
+
+`Win+L` no Windows também bloqueia o Fedora. Ao destravar o Windows, o Fedora não destrava
+sozinho, por segurança: ele só volta a aceitar entrada do Crab.
+
+- Windows: `WTSRegisterSessionNotification` avisa o bloqueio.
+- Fedora: `loginctl lock-session`.
+- Tempo estimado: 1 noite.
+
+### 3. Arrastar arquivo entre as telas
+
+Primeira versão, sem drag and drop real no Wayland: arrastar um arquivo até a borda envia o
+arquivo. Ele cai em `~/Downloads/Crab` do outro lado e aparece uma notificação.
+
+- Windows: detectar arrasto em andamento (`DoDragDrop` de outro app) quando o cursor sai pela borda.
+- Fedora: o caminho inverso precisa ser pensado. O GNOME não deixa um app sem janela ler o arrasto.
+- Soltar direto dentro de uma janela do outro lado fica para quando o Wayland permitir.
+- Tempo estimado: 1 semana de noites. Maior risco entre os três.
+
 ## Próximo passo (sessão no Fedora)
 
 1. Conferir a versão: `gnome-shell --version` e `rpm -q xdg-desktop-portal xdg-desktop-portal-gnome`.
