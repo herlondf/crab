@@ -179,6 +179,55 @@ arquivo. Ele cai em `~/Downloads/Crab` do outro lado e aparece uma notificação
 - Soltar direto dentro de uma janela do outro lado fica para quando o Wayland permitir.
 - Tempo estimado: 1 semana de noites. Maior risco entre os três.
 
+### 4. Ligar o Fedora pela borda
+
+O cursor chega na borda e o cliente não responde: o servidor manda Wake-on-LAN para o MAC do
+cliente, guardado no pareamento. O cursor fica no Windows até o cliente conectar.
+
+- Fedora: ligar o WoL na placa (`nmcli connection modify <con> 802-3-ethernet.wake-on-lan magic`).
+- Só funciona com cabo, na maioria das placas.
+- Tempo estimado: 1 noite.
+
+### 5. Atalhos que agem do outro lado
+
+Dois modos.
+
+**Comando remoto.** Um atalho no Windows roda um comando no Fedora sem mover o cursor. Exemplo:
+`Ctrl+Alt+T` abre um terminal no Fedora.
+
+**Tradução de atalhos.** Com o foco no Fedora, os atalhos do Windows que você já usa fazem o
+equivalente lá. Exemplos: `Win+E` abre o Nautilus, `Win+Shift+S` abre a captura de tela,
+`Win+L` bloqueia.
+
+Os dois vêm do arquivo de configuração **do cliente**:
+
+```toml
+[remote]          # comando remoto: vale com o foco em qualquer lado
+"ctrl+alt+t" = "gnome-terminal"
+
+[translate]       # tradução: vale só com o foco no Fedora
+"win+e"       = "nautilus"
+"win+shift+s" = "gnome-screenshot -i"
+"win+l"       = "loginctl lock-session"
+```
+
+Segurança: o servidor só manda o atalho apertado. Quem decide o comando é o Fedora, pela própria
+configuração. Uma conexão nunca consegue mandar um comando qualquer para ser executado.
+
+O Crab já vem com uma tabela padrão de traduções para os atalhos mais comuns do Windows. O
+usuário troca ou apaga qualquer linha.
+
+- Tempo estimado: 2 noites.
+
+### 6. Histórico de clipboard dos dois PCs
+
+Um histórico só, com o que foi copiado nas duas máquinas, com busca. Abre por um atalho
+(padrão: `Win+Shift+V`) na máquina que está com o foco.
+
+- Guarda os últimos 100 textos em memória. Não grava em disco por padrão, porque o clipboard tem senha.
+- Precisa de uma janela pequena nos dois sistemas. É o primeiro item que exige interface gráfica.
+- Tempo estimado: 3 noites.
+
 ## Próximo passo (sessão no Fedora)
 
 1. Conferir a versão: `gnome-shell --version` e `rpm -q xdg-desktop-portal xdg-desktop-portal-gnome`.
