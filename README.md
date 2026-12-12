@@ -50,6 +50,7 @@ estes quatro pontos desde o início.
 | RF08 | O servidor escuta só na placa da rede local e mostra esse IP. Ignora VPN, WSL, Hyper-V e endereços `169.254.x.x`. |
 | RF09 | Se a conexão cair, o cliente reconecta sozinho e o foco volta para o Windows. |
 | RF10 | Pareamento na primeira conexão: o cliente mostra um código curto, o servidor confirma. Depois disso, conecta direto. |
+| RF11 | Teclado ABNT2 correto no cliente: `ç`, acentos com tecla morta (`´`, `~`, `^`, `` ` ``, `¨`), `AltGr` e a tecla `/?` do ABNT2 chegam certos no Fedora. O Crab envia a tecla física e o layout do Fedora decide o caractere, então os dois precisam estar em ABNT2. Teste fixo: digitar `ação, pão, über, à, 1/2?` e comparar. |
 
 ### Não funcionais
 
