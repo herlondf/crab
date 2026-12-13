@@ -32,6 +32,8 @@ pub struct TextClipboard {
     /// Os tipos que o clipboard oferece agora, pelo último `SelectionOwnerChanged`.
     /// `None` enquanto nenhum sinal chegou.
     available: Arc<Mutex<Option<Vec<String>>>>,
+    /// Avisa quando outro programa põe texto no clipboard.
+    changes: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
 }
 
 impl TextClipboard {
@@ -44,6 +46,7 @@ impl TextClipboard {
         // O KDE não responde a um SelectionRead de tipo que não está na oferta atual, então o
         // Crab acompanha a oferta e só pede o que existe.
         let (owner_tx, owner_ready) = tokio::sync::oneshot::channel();
+        let (changes_tx, changes) = tokio::sync::mpsc::unbounded_channel();
         {
             let clipboard = clipboard.clone();
             let available = available.clone();
@@ -66,7 +69,14 @@ impl TextClipboard {
                         ours = ?change.session_is_owner(),
                         "o dono do clipboard mudou"
                     );
+                    let has_text = change
+                        .mime_types()
+                        .iter()
+                        .any(|m| TEXT_MIMES.contains(&m.as_str()));
                     *available.lock().unwrap() = Some(change.mime_types().to_vec());
+                    if has_text && change.session_is_owner() != Some(true) {
+                        let _ = changes_tx.send(());
+                    }
                 }
             });
         }
@@ -117,7 +127,13 @@ impl TextClipboard {
             session,
             offered,
             available,
+            changes: Mutex::new(Some(changes)),
         })
+    }
+
+    /// O canal que avisa quando outro programa copia texto. Só pode ser pego uma vez.
+    pub fn take_changes(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<()>> {
+        self.changes.lock().unwrap().take()
     }
 
     /// Lê o texto do clipboard do sistema. `None` se não houver texto.

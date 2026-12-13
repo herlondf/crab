@@ -14,14 +14,20 @@ use reis::{
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
+use crate::proto::Rect;
+
 /// Um evento de entrada. Códigos de tecla e botão são do evdev (`linux/input-event-codes.h`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[allow(dead_code)] // Button e Scroll entram em uso na Fase 3.
 pub enum Input {
     Key { code: u32, pressed: bool },
     Button { code: u32, pressed: bool },
+    /// Movimento relativo.
     Motion { dx: f64, dy: f64 },
-    Scroll { dx: f64, dy: f64 },
+    /// Cursor para a posição, em pixels lógicos. Usa o dispositivo absoluto; sem ele, move
+    /// pela diferença desde a última posição.
+    MoveTo { x: f64, y: f64 },
+    /// Rolagem em 1/120 de dente da roda; `dy` positivo rola para baixo.
+    Scroll { dx: i32, dy: i32 },
     /// Solta toda tecla e botão que o Crab apertou e ainda não soltou (RF05).
     ReleaseAll,
 }
@@ -30,6 +36,7 @@ pub enum Input {
 pub struct Injector {
     tx: mpsc::UnboundedSender<Input>,
     ready: watch::Receiver<bool>,
+    screens: watch::Receiver<Vec<Rect>>,
 }
 
 impl Injector {
@@ -40,6 +47,7 @@ impl Injector {
     pub async fn start(context: ei::Context) -> Result<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
         let (ready_tx, ready) = watch::channel(false);
+        let (screens_tx, screens) = watch::channel(Vec::new());
         let (started_tx, started) = oneshot::channel::<Result<()>>();
         std::thread::Builder::new()
             .name("crab-eis".into())
@@ -61,7 +69,7 @@ impl Injector {
                     match handshake {
                         Ok((connection, events)) => {
                             let _ = started_tx.send(Ok(()));
-                            run(connection, events, rx, ready_tx).await;
+                            run(connection, events, rx, ready_tx, screens_tx).await;
                         }
                         Err(err) => {
                             let _ = started_tx.send(Err(anyhow!("handshake do EIS falhou: {err}")));
@@ -70,7 +78,7 @@ impl Injector {
                 });
             })?;
         started.await.context("a thread do EIS morreu")??;
-        Ok(Self { tx, ready })
+        Ok(Self { tx, ready, screens })
     }
 
     pub fn send(&self, input: Input) -> Result<()> {
@@ -86,6 +94,11 @@ impl Injector {
             bail!("a conexão com o EIS caiu antes de o teclado ficar pronto");
         }
         Ok(())
+    }
+
+    /// As telas do sistema, pelas regiões do dispositivo absoluto. Vazio se não houver.
+    pub fn screens(&self) -> Vec<Rect> {
+        self.screens.borrow().clone()
     }
 
     /// Aperta e solta uma tecla.
@@ -106,6 +119,8 @@ struct State {
     sequence: u32,
     keys_down: BTreeSet<u32>,
     buttons_down: BTreeSet<u32>,
+    /// Última posição pedida por `MoveTo`, para o modo relativo.
+    last_pos: Option<(f64, f64)>,
 }
 
 async fn run(
@@ -113,6 +128,7 @@ async fn run(
     mut events: reis::tokio::EiConvertEventStream,
     mut rx: mpsc::UnboundedReceiver<Input>,
     ready: watch::Sender<bool>,
+    screens: watch::Sender<Vec<Rect>>,
 ) {
     let mut state = State {
         connection,
@@ -120,6 +136,7 @@ async fn run(
         sequence: 0,
         keys_down: BTreeSet::new(),
         buttons_down: BTreeSet::new(),
+        last_pos: None,
     };
 
     loop {
@@ -144,6 +161,12 @@ async fn run(
             },
         }
         let _ = ready.send(state.find(DeviceCapability::Keyboard).is_some());
+        let now = state.screens();
+        screens.send_if_modified(|old| {
+            let changed = *old != now;
+            *old = now;
+            changed
+        });
     }
     let _ = ready.send(false);
 }
@@ -156,13 +179,29 @@ impl State {
                 e.seat.bind_capabilities(
                     DeviceCapability::Keyboard
                         | DeviceCapability::Pointer
+                        | DeviceCapability::PointerAbsolute
                         | DeviceCapability::Button
                         | DeviceCapability::Scroll,
                 );
                 let _ = self.connection.flush();
             }
             EiEvent::DeviceAdded(e) => {
-                info!(name = ?e.device.name(), kind = ?e.device.device_type(), "dispositivo EIS");
+                let caps: Vec<_> = [
+                    DeviceCapability::Pointer,
+                    DeviceCapability::PointerAbsolute,
+                    DeviceCapability::Keyboard,
+                    DeviceCapability::Button,
+                    DeviceCapability::Scroll,
+                ]
+                .into_iter()
+                .filter(|c| e.device.has_capability(*c))
+                .collect();
+                info!(
+                    name = ?e.device.name(),
+                    ?caps,
+                    regions = ?e.device.regions(),
+                    "dispositivo EIS"
+                );
                 self.devices.push(Dev {
                     device: e.device,
                     resumed: false,
@@ -188,6 +227,25 @@ impl State {
             EiEvent::Disconnected(e) => warn!(reason = ?e.reason, "EIS desconectou"),
             _ => {}
         }
+    }
+
+    fn screens(&self) -> Vec<Rect> {
+        self.devices
+            .iter()
+            .find(|d| d.device.has_capability(DeviceCapability::PointerAbsolute))
+            .map(|d| {
+                d.device
+                    .regions()
+                    .iter()
+                    .map(|r| Rect {
+                        x: r.x as i32,
+                        y: r.y as i32,
+                        width: r.width,
+                        height: r.height,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn find(&self, cap: DeviceCapability) -> Option<&Device> {
@@ -221,10 +279,24 @@ impl State {
                         .map(|p| p.motion_relative(dx as f32, dy as f32))
                 });
             }
+            Input::MoveTo { x, y } => {
+                if self.find(DeviceCapability::PointerAbsolute).is_some() {
+                    self.emit(DeviceCapability::PointerAbsolute, |dev| {
+                        dev.interface::<ei::PointerAbsolute>()
+                            .map(|p| p.motion_absolute(x as f32, y as f32))
+                    });
+                } else if let Some((lx, ly)) = self.last_pos {
+                    self.apply(Input::Motion {
+                        dx: x - lx,
+                        dy: y - ly,
+                    });
+                }
+                self.last_pos = Some((x, y));
+            }
             Input::Scroll { dx, dy } => {
                 self.emit(DeviceCapability::Scroll, |dev| {
                     dev.interface::<ei::Scroll>()
-                        .map(|s| s.scroll(dx as f32, dy as f32))
+                        .map(|s| s.scroll_discrete(dx, dy))
                 });
             }
             Input::ReleaseAll => {

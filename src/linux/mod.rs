@@ -3,3 +3,4 @@
 pub mod clipboard;
 pub mod inject;
 pub mod portal;
+pub mod client;
