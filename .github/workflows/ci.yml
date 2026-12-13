@@ -1,0 +1,147 @@
+name: CI
+
+# Todo push no main que passa nas verificações vira release quando a versão do Cargo.toml
+# ainda não tem tag. Para publicar, suba a versão: scripts/bump-version.sh X.Y.Z
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Formato e lints (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: Testes (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+
+  build:
+    name: Pacote (${{ matrix.name }})
+    needs: [check, test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu mais antigo suportado, para o binário rodar com glibc mais velha também.
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+          - { os: windows-latest, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Empacotar (.tar.gz)
+        if: runner.os == 'Linux'
+        run: |
+          v=$(scripts/version.sh)
+          mkdir dist
+          tar -C target/release -czf "dist/crab-$v-linux-x86_64.tar.gz" crab
+      - name: Empacotar (.zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"$' | Select-Object -First 1).Matches.Groups[1].Value
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive -Path target/release/crab.exe -DestinationPath "dist/crab-$v-windows-x86_64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crab-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  # A versão do Cargo.toml já foi publicada?
+  version:
+    name: Versão
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: v
+        run: |
+          v=$(scripts/version.sh)
+          [ -n "$v" ] || { echo "::error::sem versão no Cargo.toml"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then
+            echo "::notice::v$v já foi publicada. Suba a versão (scripts/bump-version.sh) para gerar outra."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    name: Release
+    needs: [build, version]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.version.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: crab-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: |
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Notas da release
+        run: |
+          v="${{ needs.version.outputs.version }}"
+          prev=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          {
+            echo "## Instalar"
+            echo
+            echo "- **Windows** (servidor, onde ficam o teclado e o mouse): extraia \`crab-$v-windows-x86_64.zip\` e rode \`crab.exe install\` num terminal. Ele copia o programa para \`%LOCALAPPDATA%\\Programs\\crab\`, liga o início com o login e já inicia o servidor. Se o Windows perguntar pelo firewall, permita em **Redes privadas**."
+            echo "- **Fedora** (cliente, Wayland): extraia \`crab-$v-linux-x86_64.tar.gz\`, rode \`./crab client\` uma vez no terminal (aceite o controle remoto e confira o código de pareamento) e depois \`./crab install\` (copia para \`~/.local/bin\` e cria o serviço \`crab.service\`)."
+            echo
+            echo "Pela linha de comando: \`gh release download v$v -R $GITHUB_REPOSITORY\`. Confira os arquivos com \`SHA256SUMS\`."
+            echo
+            echo "## Mudanças"
+            echo
+            git log --no-merges --format='- %s' ${prev:+$prev..}HEAD
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="v${{ needs.version.outputs.version }}"
+          gh release create "$v" dist/* --target "$GITHUB_SHA" --title "Crab $v" --notes-file "$RUNNER_TEMP/notes.md"

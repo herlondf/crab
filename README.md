@@ -4,146 +4,203 @@ Um teclado e um mouse para dois computadores, pela rede. O cursor passa pela bor
 teclado vai junto. Mesma ideia do Deskflow, feito para o caso que ele atende mal: servidor
 Windows, cliente Fedora com Wayland.
 
-Estado: **proposta**. Nada implementado ainda.
+Estado: **MVP pronto** (fases 0 a 5). Testado com um Windows 11 (VM, teclado ABNT2) e um
+Fedora 45 com KDE Plasma 6.8 no Wayland.
 
 ## Por que não o Deskflow
 
-Usamos o Deskflow entre um Windows 11 e um Fedora (GNOME, Wayland). Funcionou, com estas falhas:
-
-| Falha | O que acontece | O que a gente supõe |
+| Falha no Deskflow | O que acontecia | Como o Crab resolve |
 | --- | --- | --- |
-| Tecla duplicada | Uma tecla aparece 2 ou 3 vezes no Fedora | O "soltar tecla" chega atrasado e o app no Wayland repete sozinho |
-| Clipboard | Copiar e colar não atravessa | O Wayland não deixa um app comum ler ou escrever o clipboard sem foco |
-| IP errado | A tela mostrou o IP da VPN, não o da rede de casa | O programa pega a primeira placa de rede, não a da LAN |
-| IP muda | Se o DHCP trocar o IP, o cliente perde o servidor | Não existe descoberta automática |
+| Tecla duplicada | Uma tecla aparecia 2 ou 3 vezes no Fedora | Só `apertou` e `soltou` atravessam; o auto-repeat do Windows é descartado e o Fedora repete sozinho. Socket com `TCP_NODELAY` |
+| Clipboard | Copiar e colar não atravessava | Portal Clipboard na mesma sessão do controle remoto, sem precisar de janela com foco |
+| IP errado | Mostrava o IP da VPN | Cada placa ganha pontos (rota padrão, placa física, rede privada); VPN, WSL, Hyper-V, Docker, `169.254.x.x` e Tailscale ficam de fora |
+| IP muda | O cliente perdia o servidor | O cliente acha o servidor por mDNS a cada conexão, pela impressão digital do certificado |
 
-Corrigir isso no Deskflow exige mexer num projeto C++ grande. O Crab começa pequeno e resolve
-estes quatro pontos desde o início.
+## Instalação
 
-## Escopo
+Baixe o pacote do sistema na [página de releases](https://github.com/herlondf/crab/releases)
+(`crab-X.Y.Z-windows-x86_64.zip` e `crab-X.Y.Z-linux-x86_64.tar.gz`; confira com `SHA256SUMS`)
+ou pela linha de comando com `gh release download -R herlondf/crab`. Também dá para compilar,
+veja [Desenvolvimento](#desenvolvimento).
 
-**Dentro**
+**No Fedora (cliente)**, numa sessão gráfica:
 
-- Um servidor Windows 11 (onde ficam o teclado e o mouse físicos).
-- Um cliente Fedora com GNOME no Wayland.
-- Teclado, mouse (movimento, botões, rolagem) e clipboard de texto.
+```sh
+crab client          # primeira vez: no terminal, para ver o pareamento
+```
 
-**Fora, por enquanto**
+1. O KDE (ou GNOME) pergunta se o Crab pode controlar o teclado e o mouse. Aceite. A permissão
+   fica salva; nas próximas vezes não pergunta.
+2. O cliente procura o servidor na rede e mostra um **código de 6 dígitos** (também numa
+   notificação).
 
-- macOS, X11, mais de um cliente, cliente Windows, servidor Linux.
-- Arrastar arquivos, clipboard de imagem.
-- Interface gráfica. A configuração é um arquivo TOML e a linha de comando.
+**No Windows (servidor)**:
 
-## Requisitos
+```bat
+crab server
+```
 
-### Funcionais
+3. Aparece uma caixa com o nome do Fedora e o mesmo código. Se for igual, clique em **Sim**.
+4. Se o Windows perguntar pelo firewall, permita em **Redes privadas**.
 
-| # | Requisito |
+Pronto. Passe o cursor pela borda direita da tela do Windows, ou aperte `ScrollLock`.
+
+Para ficar ligado sempre, feche os dois e rode em cada máquina:
+
+```sh
+crab install
+```
+
+- Windows: copia para `%LOCALAPPDATA%\Programs\crab\`, sobe com o login (sem janela) e já
+  inicia. Rodando como administrador, cria a regra do firewall.
+- Fedora: copia para `~/.local/bin/crab` e cria o serviço de usuário `crab.service`.
+
+`crab uninstall` desfaz.
+
+## Uso
+
+| Ação | Como |
 | --- | --- |
-| RF01 | O servidor captura teclado e mouse no Windows e, quando o foco está no cliente, não deixa as teclas chegarem ao Windows. |
-| RF02 | O cliente injeta teclado e mouse no Fedora Wayland. |
-| RF03 | O cursor troca de máquina ao passar pela borda configurada (ex.: direita do Windows leva ao Fedora). |
-| RF04 | Um atalho troca de máquina sem usar o mouse (padrão: `ScrollLock`). |
-| RF05 | Ao trocar de máquina, todas as teclas e botões apertados são soltos do lado que perdeu o foco. Nenhuma tecla fica presa. |
-| RF06 | O clipboard de texto sincroniza nos dois sentidos. |
-| RF07 | O cliente acha o servidor na rede sozinho (mDNS). Também aceita IP fixo no arquivo de configuração. |
-| RF08 | O servidor escuta só na placa da rede local e mostra esse IP. Ignora VPN, WSL, Hyper-V e endereços `169.254.x.x`. |
-| RF09 | Se a conexão cair, o cliente reconecta sozinho e o foco volta para o Windows. |
-| RF10 | Pareamento na primeira conexão: o cliente mostra um código curto, o servidor confirma. Depois disso, conecta direto. |
-| RF11 | Teclado ABNT2 correto no cliente: `ç`, acentos com tecla morta (`´`, `~`, `^`, `` ` ``, `¨`), `AltGr` e a tecla `/?` do ABNT2 chegam certos no Fedora. O Crab envia a tecla física e o layout do Fedora decide o caractere, então os dois precisam estar em ABNT2. Teste fixo: digitar `ação, pão, über, à, 1/2?` e comparar. |
+| Ir para o Fedora | Cursor pela borda do lado configurado (padrão: direita) ou `ScrollLock` |
+| Voltar | Cursor pela borda oposta no Fedora, ou `ScrollLock` |
+| Copiar e colar | Normal. Texto copiado num lado fica disponível no outro |
 
-### Não funcionais
+Arrastando algo (botão do mouse apertado), o cursor não troca de máquina.
 
-| # | Requisito |
+### Comandos
+
+| Comando | Faz |
 | --- | --- |
-| RNF01 | Tecla sem duplicar: só `press` e `release` são enviados. A repetição fica com o sistema do cliente. |
-| RNF02 | Latência da tecla abaixo de 10 ms na LAN cabeada. Socket com `TCP_NODELAY`. |
-| RNF03 | Tráfego criptografado. Teclado passa senha; texto puro na rede não é aceitável. |
-| RNF04 | Um binário por sistema, sem instalar runtime. |
-| RNF05 | Servidor inicia com o login do Windows. Cliente roda como serviço de usuário do systemd. |
-| RNF06 | Log com nível ajustável (`RUST_LOG`) para diagnosticar atraso e tecla duplicada. |
+| `crab server` | Servidor (Windows). `--client-side left` muda o lado; `--bind` escolhe a placa |
+| `crab client` | Cliente (Fedora). `--server 192.168.0.10` pula a busca por mDNS |
+| `crab info` | Placas de rede e a escolhida, certificado, pareamentos, caminho da configuração |
+| `crab unpair` | Esquece os pareamentos desta máquina |
+| `crab install` / `uninstall` | Liga ou desliga o início automático |
+
+### Configuração
+
+Opcional. Windows: `%APPDATA%\crab\config.toml`. Fedora: `~/.config/crab/config.toml`.
+
+```toml
+[server]
+client_side = "right"    # left, right, top, bottom: onde o Fedora fica em relação ao Windows
+switch_key = "ScrollLock" # ou Pause, PrintScreen, Insert, RightCtrl, F13, F24
+bind = "auto"            # ou um IP, ou o nome da placa ("Ethernet", "Wi-Fi")
+port = 24801
+
+[client]
+server = "auto"          # ou "192.168.0.10" / "192.168.0.10:24801"
+```
+
+### Problemas comuns
+
+| Sintoma | O que fazer |
+| --- | --- |
+| `nenhum servidor achado por mDNS` | O servidor está rodando? O firewall do Windows liberou o Crab? Teste com `crab client --server IP` (o IP aparece no log do servidor e em `crab info`) |
+| `o certificado do servidor ... não é o do pareamento` | O servidor foi reinstalado ou trocou de máquina. `crab unpair` no Fedora e conecte de novo |
+| Tecla presa ou duplicada | Rode os dois com `RUST_LOG=crab=trace` e compare os eventos `tecla` dos dois lados |
+| O cursor não passa para o Fedora | Veja `client_side`. Com mais de uma tela no Windows, a borda é a da área de todas as telas |
+| Log do servidor em segundo plano | `%LOCALAPPDATA%\crab\crab.log` |
+| Log do cliente como serviço | `journalctl --user -u crab -f` |
 
 ### Limites conhecidos
 
-- No Windows, telas de UAC e de login rodam numa área protegida. O hook de teclado não pega nada
-  ali. Nessas telas, o teclado fica no Windows.
-- No Wayland, injetar entrada exige a permissão de controle remoto do GNOME. O usuário aceita uma
-  vez; a permissão fica salva pelo portal (`persist_mode`).
+- No Windows, telas de UAC, de login e de bloqueio rodam numa área protegida. O hook não pega
+  nada ali; nessas telas o teclado fica no Windows.
+- Com o foco no Fedora, o cursor do Windows fica parado no meio da tela do Windows.
+- `Ctrl+Alt+Del` sempre vai para o Windows.
+- Só texto no clipboard, até 1 MiB.
+- O cliente foi testado no KDE Plasma 6.8. O GNOME tem os mesmos portais (RemoteDesktop com
+  `ConnectToEIS` e Clipboard), mas ainda não foi testado.
+- No Wayland, o texto que o Crab põe no clipboard some se o cliente fechar (o dono do clipboard
+  é o processo). Como serviço, ele fica rodando.
 
-## Arquitetura
+## Como funciona
 
 ```
- Windows (servidor)                         Fedora (cliente)
- ┌──────────────────────┐                  ┌──────────────────────────┐
- │ hooks LL teclado/mouse│                  │ portal RemoteDesktop     │
- │        │              │   TLS / TCP      │   └─ libei (injeção)     │
- │   máquina de foco ────┼──────────────────┼─► eventos                │
- │        │              │   24801          │                          │
- │ clipboard Win32 ◄─────┼──────────────────┼─► portal Clipboard       │
- │ mDNS anúncio          │                  │ mDNS busca               │
- └──────────────────────┘                  └──────────────────────────┘
+ Windows (servidor)                           Fedora (cliente)
+ ┌──────────────────────────┐                ┌──────────────────────────────┐
+ │ hooks LL teclado/mouse   │                │ portal RemoteDesktop         │
+ │   └─ máquina de foco ────┼──── TLS 1.3 ───┼─► EIS (reis): teclado,       │
+ │ clipboard (sequência) ◄──┼──── TCP 24801 ─┼─► mouse absoluto, rolagem    │
+ │ mDNS: anuncia na LAN     │                │ portal Clipboard             │
+ └──────────────────────────┘                │ mDNS: procura o servidor     │
+                                             └──────────────────────────────┘
 ```
 
-Um binário só, `crab`, com dois modos: `crab server` e `crab client`. O código de cada sistema
-fica atrás de `#[cfg(target_os = ...)]`.
+Um binário só, `crab`, com o código de cada sistema atrás de `#[cfg(...)]`.
+
+- **Teclado**: o hook pega o scancode físico e o servidor converte para keycode do evdev
+  (`src/keymap.rs`). O layout do Fedora decide o caractere, então os dois precisam estar em
+  ABNT2. O Windows manda um `Ctrl` falso junto com o `AltGr` e `Shift` falsos com as setas
+  quando o NumLock está ligado; o Crab descarta esses.
+- **Foco** (`src/server/focus.rs`): uma tecla apertada de um lado é solta do mesmo lado, mesmo
+  se o foco trocar no meio. Ao devolver o foco, o cliente solta tudo que estiver apertado.
+- **Mouse**: o servidor guarda a posição do cursor no Fedora (o cliente informa as telas pelas
+  regiões do dispositivo absoluto do EIS) e manda posições absolutas. Por isso sabe sozinho
+  quando o cursor volta pela borda.
+- **Segurança**: cada máquina tem um certificado próprio. TLS 1.3 com certificado dos dois
+  lados; cada um guarda a impressão digital do outro no pareamento. O código de 6 dígitos sai
+  das duas impressões: um intermediário teria certificados próprios e os códigos não bateriam.
+- **Queda**: ping a cada 2 s. Sem resposta por 7 s, o servidor devolve o foco ao Windows e o
+  cliente solta as teclas e reconecta.
 
 ### Protocolo
 
-Mensagens com tamanho no começo, serializadas com `postcard`. Rascunho:
+Mensagens com tamanho (`u32`) e `postcard`, dentro do TLS (`src/proto.rs`):
+`Hello`, `Welcome`, `PairPending`, `Rejected`, `Enter`, `Leave`, `Key`, `Button`, `Motion`,
+`Scroll`, `Clipboard`, `Ping`, `Pong`.
 
-```rust
-enum Msg {
-    Hello { version: u16, name: String },
-    Enter { x: f64, y: f64 },        // foco foi para o cliente
-    Leave,                           // foco voltou para o servidor
-    Key { code: u32, pressed: bool },// evdev keycode, já convertido no servidor
-    Button { code: u32, pressed: bool },
-    Motion { dx: f64, dy: f64 },
-    Scroll { dx: f64, dy: f64 },
-    Clipboard { text: String },
-    Ping,
-}
+### O que aprendemos na Fase 0
+
+- No KDE, `SelectionRead` de um tipo que não está no clipboard **fica sem resposta** (o portal
+  registra o erro mas não responde). O Crab acompanha `SelectionOwnerChanged` e só pede tipos
+  oferecidos.
+- O EIS do KDE oferece um dispositivo de ponteiro absoluto com as regiões das telas, o que
+  permite o servidor guardar a posição do cursor.
+
+## Desenvolvimento
+
+```sh
+cargo test                     # máquina de foco, mapa de teclas, protocolo, TLS, placas
+cargo clippy --all-targets
 ```
 
-A conversão de tecla (scancode do Windows para keycode evdev do Linux) fica no servidor. Assim o
-cliente só repassa.
+Binário do Windows a partir do Fedora, com [Zig](https://ziglang.org) e
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
 
-## Stack
+```sh
+rustup target add x86_64-pc-windows-gnu
+cargo zigbuild --release --target x86_64-pc-windows-gnu
+```
 
-| Parte | Escolha | Motivo |
-| --- | --- | --- |
-| Linguagem | Rust estável | Pedido do projeto. Binário único, sem runtime. |
-| Async | `tokio` | Rede, timers e reconexão. |
-| Criptografia | `rustls` + `tokio-rustls`, certificado próprio com fingerprint fixado no pareamento | TLS padrão, sem CA. |
-| Serialização | `serde` + `postcard` | Mensagens pequenas e rápidas. |
-| Captura no Windows | `windows` (crate oficial): `SetWindowsHookExW` com `WH_KEYBOARD_LL` e `WH_MOUSE_LL` | API do próprio Windows. |
-| Clipboard no Windows | `arboard` | Já resolve a API Win32. |
-| Injeção no Fedora | `ashpd` (portal RemoteDesktop, `ConnectToEIS`) + `reis` (libei em Rust puro) | Caminho oficial do GNOME no Wayland. |
-| Clipboard no Fedora | `ashpd`, portal Clipboard da mesma sessão RemoteDesktop | Único jeito sem foco de janela no GNOME. **Validar primeiro.** |
-| Descoberta | `mdns-sd` | mDNS em Rust puro, Windows e Linux. |
-| Configuração | `serde` + `toml`, `clap` para a linha de comando | Simples. |
-| Log | `tracing` + `tracing-subscriber` | Filtro por `RUST_LOG`. |
+O CI (`.github/workflows/ci.yml`) roda formato, lints e testes no Linux e no Windows e gera os
+pacotes dos dois sistemas.
 
-## Riscos
+### Releases
 
-| Risco | Como verificar | Plano B |
-| --- | --- | --- |
-| `reis` ou o portal não funcionarem na versão do GNOME do Fedora | Fase 0: injetar uma tecla | Usar `libei` em C via FFI, ou `uinput` (exige permissão em `/dev/uinput`) |
-| Portal Clipboard indisponível ou exigindo foco | Fase 0: ler e escrever um texto | `wl-clipboard` com janela invisível, ou extensão do GNOME |
-| Tecla duplicada mesmo com `TCP_NODELAY` | Medir no log o tempo entre `press` e `release` | Enviar `release` com prioridade e checar a fila do cliente |
+Todo push no `main` que passa na CI vira release quando a versão do `Cargo.toml` ainda não tem
+tag, como no Spider e no Raven. Para publicar uma versão nova:
 
-## Fases
+```sh
+scripts/bump-version.sh 0.2.0
+git commit -am "Versão 0.2.0" && git push   # no main
+```
 
-| Fase | Entrega | Onde | Tempo estimado |
-| --- | --- | --- | --- |
-| 0 | Prova no Fedora: abrir sessão do portal, injetar "a", ler e escrever o clipboard | Fedora | 1 noite |
-| 1 | Protocolo + TLS + cliente injetando teclas que vêm de um servidor de teste | Fedora | 1 a 2 noites |
-| 2 | Captura de teclado no Windows + troca pelo atalho `ScrollLock` | Windows | 2 noites |
-| 3 | Mouse + troca pela borda da tela | Os dois | 2 noites |
-| 4 | Clipboard de texto nos dois sentidos | Os dois | 1 a 2 noites |
-| 5 | mDNS, escolha da placa de rede, pareamento, início automático | Os dois | 2 noites |
+A CI cria a tag `v0.2.0` e a release com o `.zip` do Windows, o `.tar.gz` do Linux, o
+`SHA256SUMS` e as notas (como instalar e os commits desde a release anterior).
 
-Total: umas 2 semanas de noites. A Fase 0 decide se o plano segue como está.
+**Servidor de demonstração**: fora do Windows, `crab server` não captura nada; quando um
+cliente entra ele digita um texto por teclas físicas ABNT2, faz um quadrado com o mouse e manda
+um texto para o clipboard. Serve para testar o cliente sem o Windows:
+
+```sh
+crab server --yes --bind 127.0.0.1   # aceita o pareamento sem perguntar
+crab client --server 127.0.0.1       # em outro terminal, com o foco num editor
+```
+
+`crab probe` (escondido) é o teste da Fase 0: abre o portal, digita "a", move o mouse e testa o
+clipboard.
 
 ## Depois do MVP
 
@@ -229,9 +286,3 @@ Um histórico só, com o que foi copiado nas duas máquinas, com busca. Abre por
 - Precisa de uma janela pequena nos dois sistemas. É o primeiro item que exige interface gráfica.
 - Tempo estimado: 3 noites.
 
-## Próximo passo (sessão no Fedora)
-
-1. Conferir a versão: `gnome-shell --version` e `rpm -q xdg-desktop-portal xdg-desktop-portal-gnome`.
-2. `cargo new` neste repositório e fazer a Fase 0: um `main.rs` que abre a sessão RemoteDesktop
-   pelo `ashpd`, conecta no EIS pelo `reis` e digita "a".
-3. Na mesma sessão, testar o portal Clipboard.
