@@ -67,6 +67,7 @@ impl Identity {
         Ok(Arc::new(config))
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
     pub fn client_config(&self) -> Result<Arc<rustls::ClientConfig>> {
         let provider = provider();
         let config = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -79,6 +80,7 @@ impl Identity {
 }
 
 /// O nome usado no SNI. O certificado não é conferido pelo nome, só pela impressão digital.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
 pub fn server_name() -> ServerName<'static> {
     ServerName::try_from("crab").expect("nome fixo válido")
 }

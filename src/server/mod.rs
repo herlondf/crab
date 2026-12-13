@@ -143,7 +143,13 @@ impl Server {
                 "versão do protocolo diferente: servidor {}, cliente {version}",
                 proto::VERSION
             );
-            proto::write_msg(&mut wr, &Msg::Rejected { reason: reason.clone() }).await?;
+            proto::write_msg(
+                &mut wr,
+                &Msg::Rejected {
+                    reason: reason.clone(),
+                },
+            )
+            .await?;
             bail!(reason);
         }
 
@@ -183,7 +189,13 @@ impl Server {
     ) -> Result<()> {
         let Ok(_guard) = self.pairing.try_lock() else {
             let reason = "outro pareamento em andamento".to_owned();
-            proto::write_msg(wr, &Msg::Rejected { reason: reason.clone() }).await?;
+            proto::write_msg(
+                wr,
+                &Msg::Rejected {
+                    reason: reason.clone(),
+                },
+            )
+            .await?;
             bail!(reason);
         };
         proto::write_msg(wr, &Msg::PairPending).await?;
@@ -202,7 +214,13 @@ impl Server {
 
         if !accepted {
             let reason = "pareamento recusado no servidor".to_owned();
-            proto::write_msg(wr, &Msg::Rejected { reason: reason.clone() }).await?;
+            proto::write_msg(
+                wr,
+                &Msg::Rejected {
+                    reason: reason.clone(),
+                },
+            )
+            .await?;
             bail!(reason);
         }
         let mut peers = self.peers.lock().unwrap();

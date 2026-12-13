@@ -30,6 +30,20 @@ const PAIRING_TIMEOUT: Duration = Duration::from_secs(130);
 const PING_EVERY: Duration = Duration::from_secs(2);
 const DEAD_AFTER: Duration = Duration::from_secs(7);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
+/// Espera depois de o servidor recusar, para não encher a tela dele de pedidos.
+const AFTER_REJECT: Duration = Duration::from_secs(60);
+
+/// O servidor recusou a conexão (pareamento negado, versão diferente...).
+#[derive(Debug)]
+struct Rejected(String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "o servidor recusou: {}", self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
 
 pub async fn run(cfg: &ClientConfig) -> Result<()> {
     let identity = Identity::load_or_create(&config::data_dir()?)?;
@@ -65,15 +79,22 @@ pub async fn run(cfg: &ClientConfig) -> Result<()> {
         )
         .await;
         injector.send(Input::ReleaseAll)?;
+        let mut wait = None;
         match result {
             Ok(()) => info!("o servidor encerrou a conexão"),
-            Err(err) => warn!("{err:#}"),
+            Err(err) => {
+                warn!("{err:#}");
+                if err.downcast_ref::<Rejected>().is_some() {
+                    info!("tentando de novo em {} s", AFTER_REJECT.as_secs());
+                    wait = Some(AFTER_REJECT);
+                }
+            }
         }
         // Uma sessão que durou não conta como falha seguida.
         if started.elapsed() > Duration::from_secs(10) {
             backoff = Duration::from_millis(500);
         }
-        tokio::time::sleep(backoff).await;
+        tokio::time::sleep(wait.unwrap_or(backoff)).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
@@ -88,7 +109,9 @@ async fn find_server(cfg: &ClientConfig, pinned: Option<&Peer>) -> Result<Socket
     )
     .await?;
     let Some(first) = found.first() else {
-        bail!("nenhum servidor achado por mDNS; o servidor está rodando? (ou defina `server` no config.toml)");
+        bail!(
+            "nenhum servidor achado por mDNS; o servidor está rodando? (ou defina `server` no config.toml)"
+        );
     };
     if pinned.is_none() && found.len() > 1 {
         let names: Vec<_> = found.iter().map(|f| f.name.as_str()).collect();
@@ -155,13 +178,17 @@ async fn connect_once(
         info!("  Pareamento: código {code}");
         info!("  Confirme no servidor se o código for o mesmo.");
         info!("==============================================");
+        notify(
+            "Crab: pareamento",
+            &format!("Código {code}. Confirme no Windows se aparecer o mesmo código."),
+        );
         reply = timeout(PAIRING_TIMEOUT, proto::read_msg(&mut rd))
             .await
             .context("o pareamento não foi confirmado a tempo")??;
     }
     let server_name = match reply {
         Some(Msg::Welcome { name, .. }) => name,
-        Some(Msg::Rejected { reason }) => bail!("o servidor recusou: {reason}"),
+        Some(Msg::Rejected { reason }) => return Err(Rejected(reason).into()),
         other => bail!("resposta inesperada do servidor: {other:?}"),
     };
     if peers.server.is_none() {
@@ -190,6 +217,8 @@ async fn connect_once(
 
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut last_seen = Instant::now();
+    let mut ping_sent: Option<Instant> = None;
+    let mut pings = 0u32;
     let result: Result<()> = async {
         loop {
             tokio::select! {
@@ -202,6 +231,17 @@ async fn connect_once(
                     };
                     match msg {
                         Msg::Ping => proto::write_msg(&mut wr, &Msg::Pong).await?,
+                        Msg::Pong => {
+                            if let Some(sent) = ping_sent.take() {
+                                let rtt = sent.elapsed();
+                                // A cada ~30 s em debug; acima de 20 ms sempre avisa.
+                                if rtt > Duration::from_millis(20) {
+                                    warn!(?rtt, "rede lenta até o servidor");
+                                } else if pings % 15 == 1 {
+                                    debug!(?rtt, "tempo de ida e volta");
+                                }
+                            }
+                        }
                         Msg::Clipboard { text } => {
                             if let Some(clipboard) = clipboard {
                                 debug!(bytes = text.len(), "clipboard do servidor");
@@ -234,6 +274,8 @@ async fn connect_once(
                         bail!("o servidor parou de responder");
                     }
                     proto::write_msg(&mut wr, &Msg::Ping).await?;
+                    ping_sent = Some(Instant::now());
+                    pings = pings.wrapping_add(1);
                 }
             }
         }
@@ -253,15 +295,37 @@ fn apply(injector: &Injector, msg: Msg) -> Result<()> {
             debug!("foco saiu");
             Input::ReleaseAll
         }
-        Msg::Key { code, pressed } => Input::Key { code, pressed },
+        Msg::Key { code, pressed } => {
+            tracing::trace!(code, pressed, "tecla");
+            Input::Key { code, pressed }
+        }
         Msg::Button { code, pressed } => Input::Button { code, pressed },
         Msg::Motion { x, y } => Input::MoveTo { x, y },
         Msg::Scroll { dx, dy } => Input::Scroll { dx, dy },
-        Msg::Pong => return Ok(()),
         other => {
             debug!(?other, "mensagem ignorada");
             return Ok(());
         }
     };
     injector.send(input)
+}
+
+/// Notificação na área de trabalho. Como serviço, o cliente não tem terminal para mostrar o
+/// código de pareamento.
+fn notify(title: &str, body: &str) {
+    let spawned = std::process::Command::new("notify-send")
+        .args([
+            "--app-name=Crab",
+            "--icon=input-keyboard",
+            "--expire-time=120000",
+        ])
+        .arg(title)
+        .arg(body)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut child) = spawned {
+        // Não deixa processo zumbi.
+        std::thread::spawn(move || child.wait());
+    }
 }

@@ -62,7 +62,10 @@ pub async fn run(args: Args) -> Result<()> {
         // Mouse: um quadrado de 100 px, voltando ao ponto de partida.
         for (dx, dy) in [(100.0, 0.0), (0.0, 100.0), (-100.0, 0.0), (0.0, -100.0)] {
             for _ in 0..20 {
-                injector.send(Input::Motion { dx: dx / 20.0, dy: dy / 20.0 })?;
+                injector.send(Input::Motion {
+                    dx: dx / 20.0,
+                    dy: dy / 20.0,
+                })?;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }

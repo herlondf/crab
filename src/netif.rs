@@ -14,6 +14,7 @@ pub struct Candidate {
     /// Nome amigável e descrição (Windows), para reconhecer placas virtuais.
     pub label: String,
     pub ip: Ipv4Addr,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
     pub mac: Option<[u8; 6]>,
     pub up: bool,
     pub loopback: bool,
@@ -62,14 +63,16 @@ const VIRTUAL: &[&str] = &[
 pub fn candidates() -> Vec<Candidate> {
     let mut out = Vec::new();
     for iface in netdev::get_interfaces() {
-        let label = format!(
-            "{} {}",
-            iface.friendly_name.clone().unwrap_or_default(),
-            iface.description.clone().unwrap_or_default()
-        );
+        // No Windows `name` é um GUID; o nome amigável ("Ethernet", "Wi-Fi") é o que se vê.
+        let name = iface
+            .friendly_name
+            .clone()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| iface.name.clone());
+        let label = iface.description.clone().unwrap_or_default();
         for net in &iface.ipv4 {
             out.push(Candidate {
-                name: iface.name.clone(),
+                name: name.clone(),
                 label: label.clone(),
                 ip: net.addr(),
                 mac: iface.mac_addr.map(|m| m.octets()),
@@ -156,12 +159,12 @@ pub fn choose(bind: &str) -> Result<Chosen> {
             ip,
         });
     }
-    match cands
-        .iter()
-        .find(|c| c.name == bind || c.label.split_whitespace().next() == Some(bind))
-    {
+    match cands.iter().find(|c| c.name.eq_ignore_ascii_case(bind)) {
         Some(c) => Ok(pick(c)),
-        None => bail!("placa \"{bind}\" não encontrada. Placas: {}", describe(&cands)),
+        None => bail!(
+            "placa \"{bind}\" não encontrada. Placas: {}",
+            describe(&cands)
+        ),
     }
 }
 
@@ -174,6 +177,7 @@ fn describe(cands: &[Candidate]) -> String {
 }
 
 /// A placa por onde sai a conexão para `peer`, para descobrir o MAC usado.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
 pub fn mac_for_local_ip(ip: Ipv4Addr) -> Option<[u8; 6]> {
     candidates().into_iter().find(|c| c.ip == ip)?.mac
 }
@@ -201,10 +205,22 @@ mod tests {
         let cands = vec![
             c("vpn0", "FortiClient VPN", "10.212.134.5", true, false),
             c("eth1", "vEthernet (WSL)", "172.28.80.1", false, false),
-            c("eth2", "vEthernet (Default Switch)", "172.17.0.1", false, false),
+            c(
+                "eth2",
+                "vEthernet (Default Switch)",
+                "172.17.0.1",
+                false,
+                false,
+            ),
             c("lo", "Loopback", "127.0.0.1", false, false),
             c("eth3", "Ethernet 2", "169.254.10.3", false, true),
-            c("eth0", "Ethernet Intel(R) I219-V", "192.168.0.42", true, true),
+            c(
+                "eth0",
+                "Ethernet Intel(R) I219-V",
+                "192.168.0.42",
+                true,
+                true,
+            ),
         ];
         assert_eq!(best(&cands).unwrap().ip.to_string(), "192.168.0.42");
     }

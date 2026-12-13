@@ -19,15 +19,30 @@ use crate::proto::Rect;
 /// Um evento de entrada. Códigos de tecla e botão são do evdev (`linux/input-event-codes.h`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Input {
-    Key { code: u32, pressed: bool },
-    Button { code: u32, pressed: bool },
+    Key {
+        code: u32,
+        pressed: bool,
+    },
+    Button {
+        code: u32,
+        pressed: bool,
+    },
     /// Movimento relativo.
-    Motion { dx: f64, dy: f64 },
+    Motion {
+        dx: f64,
+        dy: f64,
+    },
     /// Cursor para a posição, em pixels lógicos. Usa o dispositivo absoluto; sem ele, move
     /// pela diferença desde a última posição.
-    MoveTo { x: f64, y: f64 },
+    MoveTo {
+        x: f64,
+        y: f64,
+    },
     /// Rolagem em 1/120 de dente da roda; `dy` positivo rola para baixo.
-    Scroll { dx: i32, dy: i32 },
+    Scroll {
+        dx: i32,
+        dy: i32,
+    },
     /// Solta toda tecla e botão que o Crab apertou e ainda não soltou (RF05).
     ReleaseAll,
 }
@@ -103,8 +118,14 @@ impl Injector {
 
     /// Aperta e solta uma tecla.
     pub fn tap(&self, code: u32) -> Result<()> {
-        self.send(Input::Key { code, pressed: true })?;
-        self.send(Input::Key { code, pressed: false })
+        self.send(Input::Key {
+            code,
+            pressed: true,
+        })?;
+        self.send(Input::Key {
+            code,
+            pressed: false,
+        })
     }
 }
 

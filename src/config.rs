@@ -18,6 +18,7 @@ pub struct Config {
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
     pub client: ClientConfig,
 }
 
@@ -87,7 +88,8 @@ impl Config {
 pub fn config_path() -> Result<PathBuf> {
     Ok(dirs::config_dir()
         .context("pasta de configuração desconhecida")?
-        .join("crab/config.toml"))
+        .join("crab")
+        .join("config.toml"))
 }
 
 /// Pasta dos dados do Crab (certificado, pares), criada se faltar.
@@ -156,6 +158,7 @@ impl Peers {
 }
 
 /// Lê `IP` ou `IP:porta`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
 pub fn parse_addr(text: &str) -> Result<std::net::SocketAddr> {
     if let Ok(addr) = text.parse() {
         return Ok(addr);

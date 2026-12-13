@@ -34,13 +34,21 @@ pub fn announce(name: &str, ip: Ipv4Addr, port: u16, fingerprint: &str) -> Resul
     daemon.enable_interface(IfKind::Addr(ip.into()))?;
     let host = format!("{}.local.", sanitize(name));
     let props = [("fp", tls::short(fingerprint)), ("v", "1")];
-    let info = ServiceInfo::new(SERVICE, name, &host, ip.to_string().as_str(), port, &props[..])?;
+    let info = ServiceInfo::new(
+        SERVICE,
+        name,
+        &host,
+        ip.to_string().as_str(),
+        port,
+        &props[..],
+    )?;
     daemon.register(info)?;
     info!(%ip, port, "anunciado por mDNS");
     Ok(Announcement { daemon })
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
 pub struct Found {
     pub name: String,
     pub addr: SocketAddr,
@@ -48,10 +56,12 @@ pub struct Found {
 }
 
 /// Procura servidores por até `wait`. Se `fingerprint` vier, para no primeiro que bater.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
 pub async fn find(wait: Duration, fingerprint: Option<String>) -> Result<Vec<Found>> {
     tokio::task::spawn_blocking(move || find_blocking(wait, fingerprint.as_deref())).await?
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
 fn find_blocking(wait: Duration, fingerprint: Option<&str>) -> Result<Vec<Found>> {
     let daemon = ServiceDaemon::new().context("mDNS indisponível")?;
     let rx = daemon.browse(SERVICE)?;

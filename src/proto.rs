@@ -71,26 +71,48 @@ pub enum Msg {
         mac: Option<[u8; 6]>,
     },
     /// Resposta do servidor: o cliente está pareado e a sessão começou.
-    Welcome { version: u16, name: String },
+    Welcome {
+        version: u16,
+        name: String,
+    },
     /// O servidor não conhece o cliente e pediu confirmação ao usuário.
     PairPending,
     /// O servidor recusou a conexão.
-    Rejected { reason: String },
+    Rejected {
+        reason: String,
+    },
 
     /// O foco foi para o cliente. Posição absoluta em pixels lógicos do cliente.
-    Enter { x: f64, y: f64 },
+    Enter {
+        x: f64,
+        y: f64,
+    },
     /// O foco voltou para o servidor. O cliente solta toda tecla e botão.
     Leave,
     /// Tecla física, em keycode do evdev (já convertida no servidor).
-    Key { code: u32, pressed: bool },
+    Key {
+        code: u32,
+        pressed: bool,
+    },
     /// Botão do mouse, em código do evdev (`BTN_LEFT` = 0x110).
-    Button { code: u32, pressed: bool },
+    Button {
+        code: u32,
+        pressed: bool,
+    },
     /// Posição absoluta do cursor, em pixels lógicos do cliente.
-    Motion { x: f64, y: f64 },
+    Motion {
+        x: f64,
+        y: f64,
+    },
     /// Rolagem em unidades de 1/120 de dente da roda. `y` positivo rola para baixo.
-    Scroll { dx: i32, dy: i32 },
+    Scroll {
+        dx: i32,
+        dy: i32,
+    },
     /// Texto do clipboard, nos dois sentidos.
-    Clipboard { text: String },
+    Clipboard {
+        text: String,
+    },
 
     Ping,
     Pong,

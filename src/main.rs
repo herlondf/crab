@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
@@ -35,7 +33,11 @@ enum Command {
     Server(ServerArgs),
     /// Cliente: recebe teclado e mouse (Fedora com Wayland).
     #[cfg(target_os = "linux")]
-    Client,
+    Client {
+        /// Endereço do servidor (`IP` ou `IP:porta`), sem procurar por mDNS.
+        #[arg(long)]
+        server: Option<String>,
+    },
     /// Mostra a placa de rede escolhida, o certificado e os pares.
     Info,
     /// Esquece os pareamentos desta máquina.
@@ -114,7 +116,12 @@ async fn run(cli: Cli) -> Result<()> {
             run_server(cfg, args).await
         }
         #[cfg(target_os = "linux")]
-        Command::Client => linux::client::run(&cfg.client).await,
+        Command::Client { server } => {
+            if let Some(server) = server {
+                cfg.client.server = server;
+            }
+            linux::client::run(&cfg.client).await
+        }
         Command::Info => info(&cfg),
         Command::Unpair => {
             let mut peers = config::Peers::load()?;
@@ -142,7 +149,7 @@ async fn run_server(cfg: Config, _args: ServerArgs) -> Result<()> {
 async fn run_server(cfg: Config, args: ServerArgs) -> Result<()> {
     tracing::warn!("fora do Windows o servidor é só uma demonstração para testar o cliente");
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let platform = Arc::new(server::demo::Demo::new(tx, args.text, args.yes));
+    let platform = std::sync::Arc::new(server::demo::Demo::new(tx, args.text, args.yes));
     server::serve(&cfg.server, platform, rx).await
 }
 

@@ -92,12 +92,24 @@ async fn run_script(tx: mpsc::UnboundedSender<Msg>, screen: Rect, text: String) 
         };
         for (code, shift) in strokes {
             if shift {
-                send(Msg::Key { code: KEY_LEFTSHIFT, pressed: true });
+                send(Msg::Key {
+                    code: KEY_LEFTSHIFT,
+                    pressed: true,
+                });
             }
-            send(Msg::Key { code, pressed: true });
-            send(Msg::Key { code, pressed: false });
+            send(Msg::Key {
+                code,
+                pressed: true,
+            });
+            send(Msg::Key {
+                code,
+                pressed: false,
+            });
             if shift {
-                send(Msg::Key { code: KEY_LEFTSHIFT, pressed: false });
+                send(Msg::Key {
+                    code: KEY_LEFTSHIFT,
+                    pressed: false,
+                });
             }
             pause(15).await;
         }
@@ -135,10 +147,32 @@ pub fn abnt2_strokes(ch: char) -> Option<Vec<(u32, bool)>> {
         let lower = c.to_ascii_lowercase();
         let shift = c.is_ascii_uppercase();
         let code = match lower {
-            'q' => 16, 'w' => 17, 'e' => 18, 'r' => 19, 't' => 20, 'y' => 21, 'u' => 22,
-            'i' => 23, 'o' => 24, 'p' => 25, 'a' => 30, 's' => 31, 'd' => 32, 'f' => 33,
-            'g' => 34, 'h' => 35, 'j' => 36, 'k' => 37, 'l' => 38, 'z' => 44, 'x' => 45,
-            'c' => 46, 'v' => 47, 'b' => 48, 'n' => 49, 'm' => 50,
+            'q' => 16,
+            'w' => 17,
+            'e' => 18,
+            'r' => 19,
+            't' => 20,
+            'y' => 21,
+            'u' => 22,
+            'i' => 23,
+            'o' => 24,
+            'p' => 25,
+            'a' => 30,
+            's' => 31,
+            'd' => 32,
+            'f' => 33,
+            'g' => 34,
+            'h' => 35,
+            'j' => 36,
+            'k' => 37,
+            'l' => 38,
+            'z' => 44,
+            'x' => 45,
+            'c' => 46,
+            'v' => 47,
+            'b' => 48,
+            'n' => 49,
+            'm' => 50,
             '1'..='9' => KEY_1 + (lower as u32 - '1' as u32),
             '0' => 11,
             ' ' => KEY_SPACE,

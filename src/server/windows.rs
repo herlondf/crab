@@ -1,0 +1,353 @@
+//! Servidor no Windows: hooks de teclado e mouse, clipboard e pareamento.
+//!
+//! Os hooks de baixo nível (`WH_KEYBOARD_LL`, `WH_MOUSE_LL`) rodam numa thread com laço de
+//! mensagens própria. Cada evento passa pela [`Focus`]; o hook só deixa o evento chegar ao
+//! Windows quando o foco está no servidor. O Windows desiste de um hook que demora (cerca de
+//! 1 s), então nada aqui bloqueia: o envio para a rede é por canal.
+
+use std::{
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+use windows::{
+    Win32::{
+        Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM},
+        System::{
+            Console::FreeConsole, DataExchange::GetClipboardSequenceNumber,
+            LibraryLoader::GetModuleHandleW,
+        },
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+            WindowsAndMessaging::{
+                CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, IDYES,
+                KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED,
+                MB_ICONQUESTION, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MSG,
+                MSLLHOOKSTRUCT, MessageBoxW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, SetWindowsHookExW,
+                TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+            },
+        },
+    },
+    core::HSTRING,
+};
+
+use super::{
+    Platform,
+    focus::{Focus, Out},
+};
+use crate::{
+    config::ServerConfig,
+    keymap::{self, ev},
+    proto::{self, Msg, Rect},
+};
+
+/// Estado que os hooks enxergam. Hook de baixo nível não recebe contexto, então é global.
+struct Hooks {
+    focus: Mutex<Focus>,
+    tx: mpsc::UnboundedSender<Msg>,
+}
+
+static HOOKS: OnceLock<Hooks> = OnceLock::new();
+
+/// Uma caixa de pareamento por vez. Ela continua aberta mesmo depois de o servidor desistir de
+/// esperar; enquanto estiver, novos pedidos são recusados em vez de empilhar caixas.
+static DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// O texto que veio do cliente e foi posto no clipboard, para não devolvê-lo.
+static LAST_REMOTE_CLIP: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn start(cfg: &ServerConfig) -> Result<(Arc<dyn Platform>, mpsc::UnboundedReceiver<Msg>)> {
+    // Coordenadas físicas em todas as telas, iguais às do hook.
+    // SAFETY: chamada simples, antes de qualquer janela.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let switch_key = keymap::switch_key(&cfg.switch_key).with_context(|| {
+        format!(
+            "tecla de troca desconhecida: \"{}\" (use ScrollLock, Pause, PrintScreen, Insert, RightCtrl, F13 ou F24)",
+            cfg.switch_key
+        )
+    })?;
+    let local = virtual_screen();
+    info!(?local, side = ?cfg.client_side, key = %cfg.switch_key, "tela do servidor");
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    if HOOKS
+        .set(Hooks {
+            focus: Mutex::new(Focus::new(cfg.client_side, switch_key, local)),
+            tx: tx.clone(),
+        })
+        .is_err()
+    {
+        bail!("os hooks já foram iniciados");
+    }
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+    std::thread::Builder::new()
+        .name("crab-hooks".into())
+        .spawn(move || hook_thread(ready_tx))?;
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .context("a thread dos hooks não respondeu")??;
+
+    std::thread::Builder::new()
+        .name("crab-clipboard".into())
+        .spawn(move || clipboard_watch(tx))?;
+
+    Ok((Arc::new(WinPlatform), rx))
+}
+
+/// Solta o console quando o servidor roda em segundo plano.
+pub fn detach_console() {
+    // SAFETY: sem pré-condições; falha se não houver console, o que não importa.
+    unsafe {
+        let _ = FreeConsole();
+    }
+}
+
+fn virtual_screen() -> Rect {
+    // SAFETY: GetSystemMetrics não tem pré-condições.
+    unsafe {
+        Rect {
+            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            width: GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32,
+            height: GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32,
+        }
+    }
+}
+
+fn hook_thread(ready: std::sync::mpsc::Sender<Result<()>>) {
+    // SAFETY: os hooks ficam instalados enquanto esta thread roda o laço de mensagens, que é
+    // o que o Windows exige para chamar os procs.
+    unsafe {
+        let module = match GetModuleHandleW(None) {
+            Ok(m) => HINSTANCE(m.0),
+            Err(e) => {
+                let _ = ready.send(Err(e.into()));
+                return;
+            }
+        };
+        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(module), 0);
+        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(module), 0);
+        match (kb, mouse) {
+            (Ok(_), Ok(_)) => {
+                let _ = ready.send(Ok(()));
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                let _ = ready.send(Err(anyhow::anyhow!("SetWindowsHookEx falhou: {e}")));
+                return;
+            }
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Aplica a decisão da [`Focus`]. Devolve `true` se o evento deve ser engolido.
+fn apply(hooks: &Hooks, out: Out) -> bool {
+    for msg in out.msgs {
+        let _ = hooks.tx.send(msg);
+    }
+    if let Some((x, y)) = out.warp {
+        // SAFETY: SetCursorPos não tem pré-condições.
+        unsafe {
+            let _ = SetCursorPos(x, y);
+        }
+    }
+    out.block
+}
+
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0
+        && let Some(hooks) = HOOKS.get()
+    {
+        // SAFETY: para WH_KEYBOARD_LL, lparam aponta para um KBDLLHOOKSTRUCT válido.
+        let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if info.flags.0 & LLKHF_INJECTED.0 == 0 && handle_key(hooks, info) {
+            return LRESULT(1);
+        }
+    }
+    // SAFETY: repassa os parâmetros recebidos.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn handle_key(hooks: &Hooks, info: &KBDLLHOOKSTRUCT) -> bool {
+    let pressed = info.flags.0 & LLKHF_UP.0 == 0;
+    let extended = info.flags.0 & LLKHF_EXTENDED.0 != 0;
+    let mut focus = hooks.focus.lock().unwrap();
+
+    // Ctrl falso que o Windows manda junto com o AltGr (scancode 0x21D). O Linux faz o AltGr
+    // sozinho; mandar esse Ctrl viraria Ctrl+Alt.
+    let fake = info.scanCode & 0x200 != 0
+        // Shift falso das setas/Home/End com NumLock ligado (E0 2A, E0 36).
+        || (extended && (info.scanCode == 0x2A || info.scanCode == 0x36));
+    let evdev = if fake {
+        None
+    } else if info.vkCode == keymap::VK_PAUSE {
+        Some(ev::KEY_PAUSE)
+    } else {
+        keymap::scancode_to_evdev(info.scanCode, extended)
+    };
+
+    let Some(code) = evdev else {
+        if !fake {
+            debug!(
+                vk = info.vkCode,
+                scan = info.scanCode,
+                extended,
+                "tecla sem mapa"
+            );
+        }
+        return focus.is_remote();
+    };
+    let out = focus.key(code, pressed);
+    drop(focus);
+    tracing::trace!(
+        code,
+        pressed,
+        sent = !out.msgs.is_empty(),
+        block = out.block,
+        "tecla"
+    );
+    apply(hooks, out)
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0
+        && let Some(hooks) = HOOKS.get()
+    {
+        // SAFETY: para WH_MOUSE_LL, lparam aponta para um MSLLHOOKSTRUCT válido.
+        let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if info.flags & LLMHF_INJECTED == 0 && handle_mouse(hooks, wparam.0 as u32, info) {
+            return LRESULT(1);
+        }
+    }
+    // SAFETY: repassa os parâmetros recebidos.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn handle_mouse(hooks: &Hooks, message: u32, info: &MSLLHOOKSTRUCT) -> bool {
+    let mut focus = hooks.focus.lock().unwrap();
+    let wheel = (info.mouseData >> 16) as u16 as i16 as i32;
+    let out = match message {
+        WM_MOUSEMOVE => {
+            let screen = virtual_screen();
+            focus.set_local(screen);
+            focus.motion(info.pt.x, info.pt.y)
+        }
+        WM_LBUTTONDOWN => focus.button(ev::BTN_LEFT, true),
+        WM_LBUTTONUP => focus.button(ev::BTN_LEFT, false),
+        WM_RBUTTONDOWN => focus.button(ev::BTN_RIGHT, true),
+        WM_RBUTTONUP => focus.button(ev::BTN_RIGHT, false),
+        WM_MBUTTONDOWN => focus.button(ev::BTN_MIDDLE, true),
+        WM_MBUTTONUP => focus.button(ev::BTN_MIDDLE, false),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let Some(code) = keymap::button_to_evdev(3 + (info.mouseData >> 16)) else {
+                return focus.is_remote();
+            };
+            focus.button(code, message == WM_XBUTTONDOWN)
+        }
+        // Windows: positivo é rolar para cima. Linux: positivo é para baixo.
+        WM_MOUSEWHEEL => focus.wheel(0, -wheel),
+        WM_MOUSEHWHEEL => focus.wheel(wheel, 0),
+        _ => return false,
+    };
+    drop(focus);
+    apply(hooks, out)
+}
+
+struct WinPlatform;
+
+impl Platform for WinPlatform {
+    fn set_client(&self, screen: Option<Rect>) {
+        if let Some(hooks) = HOOKS.get() {
+            let out = hooks.focus.lock().unwrap().set_client(screen);
+            apply(hooks, out);
+        }
+    }
+
+    fn set_clipboard(&self, text: String) {
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.clone())) {
+            Ok(()) => *LAST_REMOTE_CLIP.lock().unwrap() = Some(text),
+            Err(err) => warn!(%err, "não deu para escrever no clipboard"),
+        }
+    }
+
+    fn confirm_pairing(&self, name: &str, code: &str) -> bool {
+        use std::sync::atomic::Ordering;
+        if DIALOG_OPEN.swap(true, Ordering::SeqCst) {
+            warn!(%name, "já há uma caixa de pareamento aberta");
+            return false;
+        }
+        let text = HSTRING::from(format!(
+            "O computador \"{name}\" quer usar o teclado e o mouse deste Windows.\n\n\
+             Código: {code}\n\n\
+             Confira se o mesmo código aparece no outro computador. Aceitar?"
+        ));
+        let title = HSTRING::from("Crab: pareamento");
+        // SAFETY: as strings vivem até o fim da chamada.
+        let answer = unsafe {
+            MessageBoxW(
+                None,
+                &text,
+                &title,
+                MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL,
+            )
+        };
+        DIALOG_OPEN.store(false, Ordering::SeqCst);
+        answer == IDYES
+    }
+}
+
+/// Olha o número de sequência do clipboard e manda o texto novo ao cliente.
+fn clipboard_watch(tx: mpsc::UnboundedSender<Msg>) {
+    // SAFETY: GetClipboardSequenceNumber não tem pré-condições.
+    let mut last_seq = unsafe { GetClipboardSequenceNumber() };
+    let mut clipboard = None;
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        if tx.is_closed() {
+            return;
+        }
+        // SAFETY: idem.
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if seq == last_seq {
+            continue;
+        }
+        last_seq = seq;
+        if clipboard.is_none() {
+            clipboard = arboard::Clipboard::new().ok();
+        }
+        let Some(c) = clipboard.as_mut() else {
+            continue;
+        };
+        let text = match c.get_text() {
+            Ok(text) => text,
+            Err(arboard::Error::ContentNotAvailable) => continue, // imagem, arquivo...
+            Err(err) => {
+                debug!(%err, "clipboard ocupado");
+                continue;
+            }
+        };
+        if text.is_empty() {
+            continue;
+        }
+        // O que veio do cliente não volta para ele.
+        if LAST_REMOTE_CLIP.lock().unwrap().as_deref() == Some(text.as_str()) {
+            continue;
+        }
+        let text = proto::clip_text(&text).to_owned();
+        debug!(bytes = text.len(), "clipboard do Windows mudou");
+        let _ = tx.send(Msg::Clipboard { text });
+    }
+}

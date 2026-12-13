@@ -93,10 +93,10 @@ pub fn scancode_to_evdev(scan: u32, extended: bool) -> Option<u32> {
             0x1C => KEY_KPENTER,
             0x1D => KEY_RIGHTCTRL,
             0x35 => KEY_KPSLASH,
-            0x37 => KEY_SYSRQ, // Print Screen
+            0x37 => KEY_SYSRQ,    // Print Screen
             0x38 => KEY_RIGHTALT, // AltGr
-            0x45 => KEY_NUMLOCK, // o Windows marca o NumLock como estendido
-            0x46 => KEY_PAUSE, // Ctrl+Break
+            0x45 => KEY_NUMLOCK,  // o Windows marca o NumLock como estendido
+            0x46 => KEY_PAUSE,    // Ctrl+Break
             0x47 => KEY_HOME,
             0x48 => KEY_UP,
             0x49 => KEY_PAGEUP,
