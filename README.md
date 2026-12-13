@@ -18,7 +18,10 @@ Fedora 45 com KDE Plasma 6.8 no Wayland.
 
 ## Instalação
 
-Baixe o binário do sistema (ou compile, veja [Desenvolvimento](#desenvolvimento)).
+Baixe o pacote do sistema na [página de releases](https://github.com/herlondf/crab/releases)
+(`crab-X.Y.Z-windows-x86_64.zip` e `crab-X.Y.Z-linux-x86_64.tar.gz`; confira com `SHA256SUMS`)
+ou pela linha de comando com `gh release download -R herlondf/crab`. Também dá para compilar,
+veja [Desenvolvimento](#desenvolvimento).
 
 **No Fedora (cliente)**, numa sessão gráfica:
 
@@ -171,7 +174,21 @@ rustup target add x86_64-pc-windows-gnu
 cargo zigbuild --release --target x86_64-pc-windows-gnu
 ```
 
-O CI (`.github/workflows/ci.yml`) roda os testes e gera os binários de Linux e Windows.
+O CI (`.github/workflows/ci.yml`) roda formato, lints e testes no Linux e no Windows e gera os
+pacotes dos dois sistemas.
+
+### Releases
+
+Todo push no `main` que passa na CI vira release quando a versão do `Cargo.toml` ainda não tem
+tag, como no Spider e no Raven. Para publicar uma versão nova:
+
+```sh
+scripts/bump-version.sh 0.2.0
+git commit -am "Versão 0.2.0" && git push   # no main
+```
+
+A CI cria a tag `v0.2.0` e a release com o `.zip` do Windows, o `.tar.gz` do Linux, o
+`SHA256SUMS` e as notas (como instalar e os commits desde a release anterior).
 
 **Servidor de demonstração**: fora do Windows, `crab server` não captura nada; quando um
 cliente entra ele digita um texto por teclas físicas ABNT2, faz um quadrado com o mouse e manda
