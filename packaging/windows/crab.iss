@@ -56,7 +56,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "autostart"; Description: "Iniciar o Crab com o Windows"; GroupDescription: "Configuração:"
-Name: "firewall"; Description: "Liberar o Crab no firewall do Windows (pede permissão de administrador; sem isso o Fedora não conecta)"; GroupDescription: "Configuração:"
+Name: "system"; Description: "Preparar o Windows para o Crab: firewall e privilégios de administrador (recomendado; pede permissão uma vez). Sem isso o Fedora não conecta e programas abertos como administrador, como o Delphi, ficam sem teclado e mouse compartilhados"; GroupDescription: "Configuração:"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "addtopath"; Description: "Pôr o comando crab no PATH"; GroupDescription: "Linha de comando:"; Flags: unchecked
 
@@ -71,55 +71,71 @@ Name: "{autoprograms}\Crab"; Filename: "{sys}\conhost.exe"; Parameters: "--headl
 Name: "{autodesktop}\Crab"; Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open"; WorkingDir: "{app}"; IconFilename: "{app}\crab.ico"; Tasks: desktopicon
 
 [Registry]
-; Início com o login, sem janela (o mesmo valor que o `crab install` e a janela usam).
+; Sem a preparação do sistema, o início é pela chave Run (sem privilégios). Com ela, quem sobe o
+; Crab é a tarefa agendada elevada que o `crab setup-admin` cria.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Crab"; \
-  ValueData: """{sys}\conhost.exe"" --headless ""{app}\crab.exe"" server --background"; Tasks: autostart; Flags: uninsdeletevalue
-; Marca que a regra do firewall foi criada, para a desinstalação removê-la.
-Root: HKCU; Subkey: "Software\Crab"; ValueType: dword; ValueName: "FirewallRule"; ValueData: 1; Tasks: firewall; Flags: uninsdeletekey
+  ValueData: """{sys}\conhost.exe"" --headless ""{app}\crab.exe"" server --background"; Tasks: autostart and not system; Flags: uninsdeletevalue
+; Marca que a preparação do sistema foi feita, para a desinstalação desfazê-la.
+Root: HKCU; Subkey: "Software\Crab"; ValueType: dword; ValueName: "SystemSetup"; ValueData: 1; Tasks: system; Flags: uninsdeletekey
 ; O PATH do usuário (ou o da máquina, instalando para todos).
 Root: HKA; Subkey: "{code:EnvKey}"; ValueType: expandsz; ValueName: "Path"; \
   ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Run]
-; Regra do firewall: um UAC só, para apagar a antiga e criar a nova. Vale em qualquer perfil de
-; rede (muita rede de casa fica como "Pública"); a conexão já exige TLS e pareamento.
-Filename: "{sys}\cmd.exe"; \
-  Parameters: "/c netsh advfirewall firewall delete rule name=Crab >nul 2>&1 & netsh advfirewall firewall add rule name=Crab dir=in action=allow enable=yes profile=any ""program={app}\crab.exe"""; \
-  Verb: "runas"; Flags: shellexec runhidden waituntilterminated; Tasks: firewall; \
-  Check: NeedsFirewallRule; StatusMsg: "Liberando o Crab no firewall..."
+; Um UAC só: tarefa de início elevado (o Crab vê o teclado mesmo com programas abertos como
+; administrador) e firewall (apaga também os bloqueios que o Windows cria sozinho).
+Filename: "{app}\crab.exe"; \
+  Parameters: "setup-admin install --exe ""{app}\crab.exe"" {code:DisabledFlag}"; \
+  Verb: "runas"; Flags: shellexec runhidden waituntilterminated; Tasks: system; \
+  Check: NeedsSystemSetup; StatusMsg: "Preparando o Windows para o Crab..."
 Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open"; \
   Description: "Abrir o Crab agora (para parear com o Fedora)"; Flags: nowait postinstall skipifsilent
-; Instalação silenciosa (atualização pelo Crab): sobe o servidor de novo e, com /RELAUNCH=1,
-; abre a janela (crab open também sobe o servidor).
-Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" server --background"; \
-  Flags: nowait runhidden; Check: WizardSilent and not Relaunch
+; Instalação silenciosa (atualização pelo Crab): sobe o servidor de novo (pela tarefa elevada,
+; se houver) e, com /RELAUNCH=1, abre a janela.
+Filename: "{app}\crab.exe"; Parameters: "start"; Flags: nowait runhidden; Check: WizardSilent and not Relaunch
 Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open"; \
   Flags: nowait runhidden; Check: Relaunch
 
 [UninstallRun]
+Filename: "{app}\crab.exe"; Parameters: "stop"; Flags: runhidden waituntilterminated; RunOnceId: "PedeParaSair"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM crab.exe"; Flags: runhidden; RunOnceId: "ParaOCrab"
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=Crab"; \
-  Verb: "runas"; Flags: shellexec runhidden waituntilterminated; Check: HasFirewallRule; RunOnceId: "TiraDoFirewall"
+Filename: "{app}\crab.exe"; Parameters: "setup-admin uninstall --exe ""{app}\crab.exe"""; \
+  Verb: "runas"; Flags: shellexec runhidden waituntilterminated; Check: HasSystemSetup; RunOnceId: "DesfazSistema"
 
 [Code]
-// Fecha o Crab antes de trocar o crab.exe (atualização): o servidor fica rodando em segundo
-// plano e seguraria o arquivo.
+// Fecha o Crab antes de trocar o crab.exe (atualização). O servidor elevado não aceita o
+// taskkill de um instalador comum: primeiro pede pelo canal local (`crab stop`), que também
+// fecha as janelas; depois o taskkill pega o que sobrou (versões antigas, sem `stop`).
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
+  Exe: String;
 begin
+  Exe := ExpandConstant('{app}\crab.exe');
+  if FileExists(Exe) then
+    Exec(Exe, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM crab.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Result := '';
 end;
 
-// A regra já existe (atualização)? Consultar não pede administrador; só cria se faltar, para
-// não mostrar o aviso do UAC a cada versão nova.
-function NeedsFirewallRule: Boolean;
+function ExecOk(Cmd, Params: String): Boolean;
 var
   Code: Integer;
 begin
-  Result := not (Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall show rule name=Crab',
-    '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0));
+  Result := Exec(ExpandConstant(Cmd), Params, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+// Já preparado (atualização)? Consultar não pede administrador; só pede se faltar algo, para
+// não mostrar o UAC a cada versão nova.
+function NeedsSystemSetup: Boolean;
+begin
+  Result := not (ExecOk('{sys}\schtasks.exe', '/query /tn Crab') and
+    ExecOk('{sys}\netsh.exe', 'advfirewall firewall show rule name=Crab'));
+end;
+
+function DisabledFlag(Param: String): String;
+begin
+  if WizardIsTaskSelected('autostart') then Result := '' else Result := '--disabled';
 end;
 
 function Relaunch: Boolean;
@@ -127,11 +143,12 @@ begin
   Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
 end;
 
-function HasFirewallRule: Boolean;
+function HasSystemSetup: Boolean;
 var
   V: Cardinal;
 begin
-  Result := RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\Crab', 'FirewallRule', V) and (V = 1);
+  Result := (RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\Crab', 'SystemSetup', V) and (V = 1)) or
+    (RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\Crab', 'FirewallRule', V) and (V = 1));
 end;
 
 function EnvKey(Param: String): String;

@@ -6,6 +6,8 @@
 #[cfg_attr(not(windows), allow(dead_code))] // usado pelo hook do Windows
 pub mod focus;
 
+#[cfg(windows)]
+pub mod admin;
 #[cfg(not(windows))]
 pub mod demo;
 #[cfg(windows)]
@@ -50,6 +52,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 const PING_EVERY: Duration = Duration::from_secs(2);
 const DEAD_AFTER: Duration = Duration::from_secs(7);
+/// Um envio que demora mais que isso derruba a sessão: com a rede empacada, o foco não pode
+/// ficar preso no cliente (o teclado do Windows ficaria engolido).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// No máximo um envio de movimento a cada 4 ms (250 por segundo): um mouse de 1000 Hz não vira
 /// 1000 pacotes por segundo no Wi-Fi. Teclas e cliques não esperam.
 const MOTION_EVERY: Duration = Duration::from_millis(4);
@@ -457,7 +462,9 @@ impl Server {
                             if batch.iter().any(|m| matches!(m, Msg::Motion { .. })) {
                                 last_motion = Instant::now();
                             }
-                            proto::write_batch(&mut wr, &batch).await?;
+                            timeout(WRITE_TIMEOUT, proto::write_batch(&mut wr, &batch))
+                                .await
+                                .context("o cliente parou de receber (envio travado)")??;
                         }
                         None => bail!("a captura parou"),
                     },
@@ -468,7 +475,9 @@ impl Server {
                                 debug!(bytes = text.len(), "clipboard do cliente");
                                 self.platform.set_clipboard(text);
                             }
-                            Some(Ok(Some(Msg::Ping))) => proto::write_msg(&mut wr, &Msg::Pong).await?,
+                            Some(Ok(Some(Msg::Ping))) => timeout(WRITE_TIMEOUT, proto::write_msg(&mut wr, &Msg::Pong))
+                                .await
+                                .context("o cliente parou de receber (envio travado)")??,
                             Some(Ok(Some(Msg::Pong))) => {
                                 if let Some(sent) = ping_sent.take() {
                                     self.control.latency.record(sent.elapsed());
@@ -483,7 +492,9 @@ impl Server {
                         if last_seen.elapsed() > DEAD_AFTER {
                             bail!("o cliente parou de responder");
                         }
-                        proto::write_msg(&mut wr, &Msg::Ping).await?;
+                        timeout(WRITE_TIMEOUT, proto::write_msg(&mut wr, &Msg::Ping))
+                            .await
+                            .context("o cliente parou de receber (envio travado)")??;
                         ping_sent = Some(Instant::now());
                     }
                     _ = &mut cancel => {
@@ -534,6 +545,7 @@ impl crate::service::Backend for Control {
             paused: false,
             autostart: autostart_state(),
             latency_ms: current.as_ref().and(self.latency.ms()),
+            elevated: elevated_state(),
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
         }
@@ -563,6 +575,16 @@ impl crate::service::Backend for Control {
                 std::process::exit(0);
             }
             Cmd::Update => crate::update::start_update(),
+            Cmd::Elevate => {
+                #[cfg(windows)]
+                std::thread::spawn(|| {
+                    match admin::exe_path().and_then(|exe| admin::elevate_setup(&exe)) {
+                        Ok(true) => admin::restart_elevated(),
+                        Ok(false) => warn!("elevação recusada; o Crab segue sem privilégios"),
+                        Err(err) => warn!("elevação falhou: {err:#}"),
+                    }
+                });
+            }
             Cmd::AnswerPairing(accept) => {
                 if let Some(tx) = self.pair_answer.lock().unwrap().take() {
                     let _ = tx.send(accept);
@@ -580,6 +602,16 @@ fn local_screen() -> Option<Rect> {
 
 #[cfg(not(windows))]
 fn local_screen() -> Option<Rect> {
+    None
+}
+
+#[cfg(windows)]
+fn elevated_state() -> Option<bool> {
+    Some(admin::is_elevated())
+}
+
+#[cfg(not(windows))]
+fn elevated_state() -> Option<bool> {
     None
 }
 

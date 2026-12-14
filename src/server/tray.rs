@@ -187,6 +187,7 @@ fn run(control: Arc<Control>) -> Result<()> {
         // A janela também muda essas opções: as marcas seguem o que está valendo.
         ui.sync_checks(&control);
         ui.sync_update();
+        super::windows::guard_elevated_foreground();
     }
     Ok(())
 }

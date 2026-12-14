@@ -302,6 +302,9 @@ fn install(setup: &Path) -> Result<()> {
                 "/VERYSILENT",
                 "/SUPPRESSMSGBOXES",
                 "/NORESTART",
+                // O servidor elevado roda o instalador elevado: sem isso ele poderia instalar
+                // "para todos os usuários".
+                "/CURRENTUSER",
                 "/RELAUNCH=1",
             ])
             .creation_flags(flags)

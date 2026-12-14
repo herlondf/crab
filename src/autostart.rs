@@ -51,14 +51,41 @@ mod imp {
             .join("crab")
             .join("crab.exe");
         let exe = super::copy_self(&dest)?;
-
-        firewall_rule(&exe);
         start_menu_shortcut(&exe);
 
-        let cmd = run_command(&exe);
-        let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
-        key.set_value("Crab", &cmd)?;
-        println!("O servidor vai subir com o login do Windows.");
+        // Elevado: tarefa de início com privilégios (funciona com programas abertos como
+        // administrador) e firewall. Comum: chave Run, e a janela oferece "Corrigir" depois.
+        let _ = Command::new("taskkill")
+            .args([
+                "/F",
+                "/IM",
+                "crab.exe",
+                "/FI",
+                &format!("PID ne {}", std::process::id()),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if crate::server::admin::is_elevated() {
+            crate::server::admin::install(&crate::server::admin::current_user(), &exe)?;
+            println!(
+                "O servidor vai subir elevado com o login do Windows (tarefa agendada \"Crab\")."
+            );
+            if crate::server::admin::run_task() {
+                println!("Servidor iniciado.");
+                return Ok(());
+            }
+        } else {
+            firewall_rule(&exe);
+            let cmd = run_command(&exe);
+            let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
+            key.set_value("Crab", &cmd)?;
+            println!("O servidor vai subir com o login do Windows.");
+            println!(
+                "Atenção: sem administrador, programas abertos como administrador (ex.: Delphi) \
+                 ficam sem o teclado e o mouse compartilhados. Rode `crab install` num terminal \
+                 de administrador, ou use \"Corrigir\" na janela do Crab."
+            );
+        }
 
         // Agora: um programa de console aberto com CREATE_NO_WINDOW roda sem janela, sem
         // precisar do conhost (que com a saída nula encerraria na hora). Tenta sair do job
@@ -83,8 +110,10 @@ mod imp {
     }
 
     fn firewall_rule(exe: &std::path::Path) {
+        // Tudo que cita o crab.exe sai, inclusive os bloqueios que o Windows cria sozinho.
         let _ = Command::new("netsh")
-            .args(["advfirewall", "firewall", "delete", "rule", "name=Crab"])
+            .args(["advfirewall", "firewall", "delete", "rule", "name=all"])
+            .arg(format!("program={}", exe.display()))
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         let added = Command::new("netsh")
@@ -124,16 +153,36 @@ mod imp {
         )
     }
 
-    /// O início com o Windows está ligado?
-    pub fn is_enabled() -> bool {
+    fn run_key_set() -> bool {
         RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey(RUN_KEY)
             .and_then(|k| k.get_value::<String, _>("Crab"))
             .is_ok()
     }
 
-    /// Liga ou desliga o início com o Windows para o binário em execução (pela bandeja).
+    /// Tira o início antigo pela chave Run (sem elevação).
+    pub fn remove_run_key() {
+        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(RUN_KEY, winreg::enums::KEY_SET_VALUE)
+        {
+            let _ = key.delete_value("Crab");
+        }
+    }
+
+    /// O início com o Windows está ligado (pela tarefa elevada ou pela chave Run)?
+    pub fn is_enabled() -> bool {
+        if crate::server::admin::task_exists() {
+            crate::server::admin::task_enabled()
+        } else {
+            run_key_set()
+        }
+    }
+
+    /// Liga ou desliga o início com o Windows (pela bandeja e pela janela).
     pub fn set_enabled(on: bool) -> Result<()> {
+        if crate::server::admin::task_exists() {
+            return crate::server::admin::set_task_enabled(on);
+        }
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
         if on {
             key.set_value("Crab", &run_command(&std::env::current_exe()?))?;
@@ -154,7 +203,14 @@ mod imp {
             .build()
             .ok()
             .is_some_and(|rt| rt.block_on(crate::ipc::connect()).is_ok());
-        if !running && let Ok(exe) = std::env::current_exe() {
+        if running {
+            return;
+        }
+        // A tarefa sobe o servidor elevado; sem ela, sobe comum.
+        if crate::server::admin::run_task() {
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
             let _ = Command::new(exe)
                 .args(["server", "--background"])
                 .stdin(std::process::Stdio::null())
@@ -201,6 +257,16 @@ mod imp {
     pub fn uninstall() -> Result<()> {
         if let Some(lnk) = shortcut_path() {
             let _ = std::fs::remove_file(lnk);
+        }
+        if crate::server::admin::task_exists() {
+            if crate::server::admin::is_elevated() {
+                crate::server::admin::uninstall(&std::env::current_exe()?)?;
+                println!("Tarefa de início e regras do firewall removidas.");
+            } else {
+                println!(
+                    "A tarefa de início elevado continua: rode `crab uninstall` num terminal de administrador para tirá-la."
+                );
+            }
         }
         let key = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(RUN_KEY, winreg::enums::KEY_SET_VALUE)?;
@@ -433,6 +499,8 @@ mod imp {
 }
 
 pub use imp::ensure_running;
+#[cfg(windows)]
+pub use imp::remove_run_key;
 pub use imp::{install, uninstall};
 #[cfg(any(windows, target_os = "linux"))]
 pub use imp::{is_enabled, set_enabled};
