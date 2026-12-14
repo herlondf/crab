@@ -86,7 +86,7 @@ Root: HKA; Subkey: "{code:EnvKey}"; ValueType: expandsz; ValueName: "Path"; \
 Filename: "{sys}\cmd.exe"; \
   Parameters: "/c netsh advfirewall firewall delete rule name=Crab >nul 2>&1 & netsh advfirewall firewall add rule name=Crab dir=in action=allow enable=yes profile=any ""program={app}\crab.exe"""; \
   Verb: "runas"; Flags: shellexec runhidden waituntilterminated; Tasks: firewall; \
-  StatusMsg: "Liberando o Crab no firewall..."
+  Check: NeedsFirewallRule; StatusMsg: "Liberando o Crab no firewall..."
 Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open"; \
   Description: "Abrir o Crab agora (para parear com o Fedora)"; Flags: nowait postinstall skipifsilent
 ; Instalação silenciosa (atualização): só sobe o servidor de novo.
@@ -107,6 +107,16 @@ var
 begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM crab.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Result := '';
+end;
+
+// A regra já existe (atualização)? Consultar não pede administrador; só cria se faltar, para
+// não mostrar o aviso do UAC a cada versão nova.
+function NeedsFirewallRule: Boolean;
+var
+  Code: Integer;
+begin
+  Result := not (Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall show rule name=Crab',
+    '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0));
 end;
 
 function HasFirewallRule: Boolean;
