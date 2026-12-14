@@ -21,6 +21,8 @@ use futures_util::StreamExt;
 use tracing::{debug, warn};
 
 const TEXT_MIMES: &[&str] = &["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
+/// Lista de arquivos copiados (Dolphin, Nautilus...).
+const URI_LIST: &str = "text/uri-list";
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
@@ -72,7 +74,7 @@ impl TextClipboard {
                     let has_text = change
                         .mime_types()
                         .iter()
-                        .any(|m| TEXT_MIMES.contains(&m.as_str()));
+                        .any(|m| TEXT_MIMES.contains(&m.as_str()) || m == URI_LIST);
                     *available.lock().unwrap() = Some(change.mime_types().to_vec());
                     if has_text && change.session_is_owner() != Some(true) {
                         let _ = changes_tx.send(());
@@ -134,6 +136,37 @@ impl TextClipboard {
     /// O canal que avisa quando outro programa copia texto. Só pode ser pego uma vez.
     pub fn take_changes(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<()>> {
         self.changes.lock().unwrap().take()
+    }
+
+    /// Arquivos copiados (`text/uri-list` com `file://`). Vazio se o clipboard não tiver.
+    pub async fn read_files(&self) -> Result<Vec<std::path::PathBuf>> {
+        let offered = self
+            .available
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|m| m.iter().any(|m| m == URI_LIST));
+        if !offered {
+            return Ok(Vec::new());
+        }
+        let call = self.clipboard.selection_read(&self.session, URI_LIST);
+        let fd: OwnedFd = match tokio::time::timeout(IO_TIMEOUT, call).await {
+            Ok(Ok(fd)) => fd.into(),
+            Ok(Err(err)) => {
+                debug!(%err, "SelectionRead de text/uri-list recusado");
+                return Ok(Vec::new());
+            }
+            Err(_) => return Ok(Vec::new()),
+        };
+        let bytes = blocking_io(move || {
+            let mut buf = Vec::new();
+            std::fs::File::from(fd).read_to_end(&mut buf)?;
+            Ok(buf)
+        })
+        .await?;
+        Ok(crate::files::parse_uri_list(&String::from_utf8_lossy(
+            &bytes,
+        )))
     }
 
     /// Lê o texto do clipboard do sistema. `None` se não houver texto.

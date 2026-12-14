@@ -6,7 +6,10 @@
 //! 1 s), então nada aqui bloqueia: o envio para a rede é por canal.
 
 use std::{
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -79,6 +82,50 @@ fn prune(focus: &mut Focus) {
     focus.prune_local(key_down, any_button);
 }
 
+/// Ctrl e Alt apertados (vistos no hook, dos dois lados) e o V de um Ctrl+V de arquivos, que
+/// é engolido até soltar.
+static CTRL: AtomicBool = AtomicBool::new(false);
+static ALT: AtomicBool = AtomicBool::new(false);
+static EAT_V: AtomicBool = AtomicBool::new(false);
+const KEY_V: u32 = 47;
+
+/// Ctrl+V com arquivos copiados do outro lado: no lugar de colar texto, a cópia de arquivos
+/// começa (quem recebe pergunta onde salvar). `true`: engolir a tecla.
+fn paste_files(code: u32, pressed: bool, remote: bool) -> bool {
+    match code {
+        ev::KEY_LEFTCTRL | ev::KEY_RIGHTCTRL => CTRL.store(pressed, Ordering::Relaxed),
+        ev::KEY_LEFTALT | ev::KEY_RIGHTALT => ALT.store(pressed, Ordering::Relaxed),
+        _ => {}
+    }
+    if code != KEY_V {
+        return false;
+    }
+    if EAT_V.load(Ordering::Relaxed) {
+        if !pressed {
+            EAT_V.store(false, Ordering::Relaxed);
+        }
+        return true; // o auto-repeat e o soltar do V engolido
+    }
+    if !pressed || !CTRL.load(Ordering::Relaxed) || ALT.load(Ordering::Relaxed) {
+        return false;
+    }
+    match crate::files::paste_action(remote) {
+        crate::files::Paste::Pass => false,
+        crate::files::Paste::Send(id) => {
+            info!("Ctrl+V no outro computador: enviando os arquivos copiados aqui");
+            EAT_V.store(true, Ordering::Relaxed);
+            crate::files::authorize_and_paste(id);
+            true
+        }
+        crate::files::Paste::Receive(id) => {
+            info!("Ctrl+V aqui: trazendo os arquivos copiados no outro computador");
+            EAT_V.store(true, Ordering::Relaxed);
+            crate::files::spawn(crate::files::receive_here(id));
+            true
+        }
+    }
+}
+
 /// O texto que veio do cliente e foi posto no clipboard, para não devolvê-lo.
 static LAST_REMOTE_CLIP: Mutex<Option<String>> = Mutex::new(None);
 
@@ -98,6 +145,7 @@ pub fn start(cfg: &ServerConfig) -> Result<(Arc<dyn Platform>, mpsc::UnboundedRe
     info!(?local, side = ?cfg.client_side, key = %cfg.switch_key, "tela do servidor");
 
     let (tx, rx) = mpsc::unbounded_channel();
+    crate::files::set_outbox(tx.clone());
     if HOOKS
         .set(Hooks {
             focus: Mutex::new(Focus::new(cfg.client_side, switch_key, local)),
@@ -144,7 +192,6 @@ pub fn set_switch_key(name: &str) -> bool {
 /// ganhar o foco com o foco do Crab no cliente, o hook fica cego e o foco ficaria preso. Volta
 /// o foco ao Windows. Chamado a cada 250 ms pela bandeja. `true` se devolveu.
 pub fn guard_elevated_foreground() -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
     static ELEVATED: OnceLock<bool> = OnceLock::new();
     static WARNED: AtomicBool = AtomicBool::new(false);
     if *ELEVATED.get_or_init(super::admin::is_elevated) {
@@ -328,6 +375,9 @@ fn handle_key(hooks: &Hooks, info: &KBDLLHOOKSTRUCT) -> bool {
         .get_or_insert_with(Default::default)
         .insert(code, info.vkCode);
     prune(&mut focus);
+    if paste_files(code, pressed, focus.is_remote()) {
+        return true;
+    }
     let out = focus.key(code, pressed);
     drop(focus);
     tracing::trace!(
@@ -403,7 +453,6 @@ impl Platform for WinPlatform {
     }
 
     fn confirm_pairing(&self, name: &str, code: &str) -> bool {
-        use std::sync::atomic::Ordering;
         if DIALOG_OPEN.swap(true, Ordering::SeqCst) {
             warn!(%name, "já há uma caixa de pareamento aberta");
             return false;
@@ -462,6 +511,14 @@ fn clipboard_watch(tx: mpsc::UnboundedSender<Msg>) {
         let Some(c) = clipboard.as_mut() else {
             continue;
         };
+        // Arquivos copiados (Explorer): vai só a oferta; o conteúdo, num Ctrl+V do outro lado.
+        if let Ok(paths) = c.get().file_list()
+            && !paths.is_empty()
+        {
+            let msg = crate::files::offer_local(paths);
+            crate::files::send_msg(msg);
+            continue;
+        }
         let text = match c.get_text() {
             Ok(text) => text,
             Err(arboard::Error::ContentNotAvailable) => continue, // imagem, arquivo...
@@ -479,6 +536,7 @@ fn clipboard_watch(tx: mpsc::UnboundedSender<Msg>) {
         }
         let text = proto::clip_text(&text).to_owned();
         debug!(bytes = text.len(), "clipboard do Windows mudou");
+        crate::files::note_text();
         let _ = tx.send(Msg::Clipboard { text });
     }
 }

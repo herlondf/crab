@@ -94,6 +94,8 @@ da bandeja. Ela fala com o Crab que está rodando: fechar a janela não derruba 
 
 Nos dois:
 
+- **Arquivos**: **Enviar arquivos…**, o andamento da cópia (com cancelar) e a pasta dos
+  arquivos recebidos (perguntar sempre ou uma pasta fixa).
 - **Rede**: a placa (Wi-Fi ou cabo, banda e sinal), a economia de energia do Wi-Fi, a latência
   da última hora e um **teste de 30 s** pela própria conexão do Crab, com um veredito simples.
   **Otimizar** tira o que faz o mouse travar no Wi-Fi: no Fedora, desliga a economia de energia
@@ -116,6 +118,24 @@ troca, esquecer, log, sair). No GNOME a bandeja precisa da extensão AppIndicato
 | Ir para o Fedora | Cursor pela borda do lado configurado (padrão: direita) ou `ScrollLock` |
 | Voltar | Cursor pela borda oposta no Fedora, ou `ScrollLock` |
 | Copiar e colar | Normal. Texto copiado num lado fica disponível no outro |
+| Copiar arquivos | Copie arquivos ou pastas (Explorer, Dolphin) e aperte `Ctrl+V` no outro computador. Ele pergunta onde salvar e copia. Também dá pelo **Enviar arquivos…** da janela e da bandeja, ou por `crab enviar` |
+
+#### Arquivos
+
+- Ao copiar arquivos, vai para o outro lado só a lista de nomes. O conteúdo só atravessa depois
+  do `Ctrl+V` (ou do "Enviar"), por uma conexão separada: o mouse e o teclado não travam
+  durante a cópia.
+- Quem recebe **sempre escolhe a pasta**. Na caixa, "Usar sempre esta pasta" faz os próximos
+  irem direto para ela; a janela tem **Perguntar sempre** para voltar.
+- Nada é sobrescrito: um nome que já existe vira `nome (1)`.
+- Pastas vão inteiras, com subpastas (inclusive vazias). Cada arquivo é conferido pelo SHA-256
+  e só ganha o nome final depois de conferido (antes fica como `.crabparcial`).
+- Se a rede cair no meio, a cópia **continua de onde parou** (até 5 tentativas). Cancelar apaga
+  o arquivo pela metade e mantém os que já chegaram.
+- No Fedora, o fim da cópia aparece numa notificação; no Windows, a pasta abre com os arquivos
+  selecionados.
+- Os dois lados precisam do Crab 0.8 ou mais novo. Só entre computadores pareados, pelo mesmo
+  TLS do teclado e do mouse.
 
 Arrastando algo (botão do mouse apertado), o cursor não troca de máquina.
 
@@ -127,6 +147,8 @@ Arrastando algo (botão do mouse apertado), o cursor não troca de máquina.
 | `crab client` | Cliente (Fedora). `--server 192.168.0.10` pula a busca por mDNS |
 | `crab gui` | Abre a janela (o Crab precisa estar rodando) |
 | `crab open` | Liga o Crab se estiver parado e abre a janela (é o que os atalhos fazem) |
+| `crab enviar <arquivos ou pastas>` | Manda ao outro computador (ele pergunta onde salvar) e mostra o andamento |
+| `crab rede` | A placa de rede e a latência; `--testar` roda o teste de 30 s, `--otimizar` aplica a otimização |
 | `crab info` | Placas de rede e a escolhida, certificado, pareamentos, caminho da configuração |
 | `crab unpair` | Esquece os pareamentos desta máquina |
 | `crab install` / `uninstall` | Liga ou desliga o início automático |
@@ -144,6 +166,9 @@ port = 24801
 
 [client]
 server = "auto"          # ou "192.168.0.10" / "192.168.0.10:24801"
+
+[files]
+save_dir = "C:\\Users\\voce\\Downloads" # pasta fixa para os recebidos (sem ela, o Crab pergunta)
 ```
 
 ### Problemas comuns
@@ -168,7 +193,10 @@ server = "auto"          # ou "192.168.0.10" / "192.168.0.10:24801"
   como administrador em foco (o instalador cuida disso).
 - Com o foco no Fedora, o cursor do Windows fica parado no meio da tela do Windows.
 - `Ctrl+Alt+Del` sempre vai para o Windows.
-- Só texto no clipboard, até 1 MiB.
+- O clipboard leva texto (até 1 MiB) e arquivos (pelo `Ctrl+V`, ver acima). Imagens copiadas
+  ainda não atravessam.
+- Colar arquivos é pelo teclado (`Ctrl+V`); o "Colar" do menu do botão direito cola só o que
+  já estava no clipboard daquele computador. Arrastar de uma tela para a outra ainda não dá.
 - O cliente foi testado no KDE Plasma 6.8. O GNOME tem os mesmos portais (RemoteDesktop com
   `ConnectToEIS` e Clipboard), mas ainda não foi testado.
 - No Wayland, o texto que o Crab põe no clipboard some se o cliente fechar (o dono do clipboard
@@ -208,7 +236,10 @@ Um binário só, `crab`, com o código de cada sistema atrás de `#[cfg(...)]`.
 
 Mensagens com tamanho (`u32`) e `postcard`, dentro do TLS (`src/proto.rs`):
 `Hello`, `Welcome`, `PairPending`, `Rejected`, `Enter`, `Leave`, `Key`, `Button`, `Motion`,
-`Scroll`, `Clipboard`, `Ping`, `Pong`.
+`Scroll`, `Clipboard`, `Ping`, `Pong` e, para arquivos, `Features`, `FilesOffer`, `PasteFiles`,
+`Pull` e `DataOpen` (a primeira mensagem de uma conexão de dados, no lugar do `Hello`). O
+servidor anuncia que entende arquivos no `Welcome` (versão 2); o cliente responde com
+`Features`. Assim um Crab antigo de um dos lados continua funcionando, só sem arquivos.
 
 ### O que aprendemos na Fase 0
 
@@ -293,8 +324,8 @@ sozinho, por segurança: ele só volta a aceitar entrada do Crab.
 
 ### 3. Arrastar arquivo entre as telas
 
-Primeira versão, sem drag and drop real no Wayland: arrastar um arquivo até a borda envia o
-arquivo. Ele cai em `~/Downloads/Crab` do outro lado e aparece uma notificação.
+Copiar e colar arquivos já existe (`Ctrl+V`, ver **Uso**). Falta o arrastar: arrastar um
+arquivo até a borda envia o arquivo pelo mesmo caminho.
 
 - Windows: detectar arrasto em andamento (`DoDragDrop` de outro app) quando o cursor sai pela borda.
 - Fedora: o caminho inverso precisa ser pensado. O GNOME não deixa um app sem janela ler o arrasto.

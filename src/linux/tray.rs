@@ -20,6 +20,7 @@ use crate::{
 
 enum Action {
     Open,
+    SendFiles,
     Update,
     TogglePause,
     Forget,
@@ -135,6 +136,16 @@ impl ksni::Tray for Tray {
             ),
             _ => {}
         }
+        items.push(
+            StandardItem {
+                label: "Enviar arquivos…".into(),
+                icon_name: "document-send".into(),
+                enabled: crate::files::peer_supports(),
+                activate: send(|| Action::SendFiles),
+                ..Default::default()
+            }
+            .into(),
+        );
         items.extend([
             MenuItem::Separator,
             CheckmarkItem {
@@ -246,6 +257,7 @@ pub async fn spawn(control: Arc<Control>) {
                 }
                 Some(action) = actions.recv() => match action {
                     Action::Open => crate::gui::spawn_window(),
+                    Action::SendFiles => crate::files::spawn(crate::files::pick_and_send()),
                     Action::Update => crate::update::start_update(),
                     Action::TogglePause => {
                         let now = !*control.paused.borrow();

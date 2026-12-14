@@ -271,6 +271,7 @@ impl eframe::App for App {
                                 Role::Server => self.server_view(ui, s),
                                 Role::Client => self.client_view(ui, s),
                             }
+                            self.files(ui, s);
                             self.network(ui, s);
                             self.preferences(ui, s);
                             self.log_view(ui, &log);
@@ -644,6 +645,118 @@ impl App {
                 });
             });
         }
+    }
+
+    fn files(&mut self, ui: &mut egui::Ui, s: &State) {
+        use crate::files::{TransferState, human};
+        let Some(f) = &s.files else { return };
+        let connected = matches!(s.status, Status::Connected { .. });
+        section(ui, "Arquivos", |ui| {
+            ui.horizontal(|ui| {
+                let send = ui
+                    .add_enabled(f.available, egui::Button::new("Enviar arquivos…"))
+                    .on_disabled_hover_text("Conecte os dois computadores para enviar");
+                if send.clicked() {
+                    self.send(Cmd::SendFiles);
+                }
+                ui.label(
+                    RichText::new("ou copie arquivos num computador e aperte Ctrl+V no outro")
+                        .weak(),
+                );
+            });
+            if connected && !f.available {
+                ui.label(
+                    RichText::new("Atualize o Crab do outro computador para trocar arquivos.")
+                        .color(AMBER),
+                );
+            }
+
+            if let Some(t) = &f.transfer {
+                ui.add_space(8.0);
+                let verb = if t.sending { "Enviando" } else { "Recebendo" };
+                match &t.state {
+                    TransferState::Running => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new(verb).strong());
+                            ui.label(RichText::new(&t.current).weak().monospace());
+                        });
+                        let p = if t.total > 0 {
+                            t.done as f32 / t.total as f32
+                        } else {
+                            0.0
+                        };
+                        ui.add(egui::ProgressBar::new(p).show_percentage());
+                        ui.horizontal(|ui| {
+                            let mut info = format!(
+                                "{} de {} · {} de {} arquivo{}",
+                                human(t.done),
+                                human(t.total),
+                                t.files_done,
+                                t.files_total,
+                                if t.files_total == 1 { "" } else { "s" }
+                            );
+                            if t.rate > 0 {
+                                info.push_str(&format!(" · {}/s", human(t.rate)));
+                            }
+                            ui.label(RichText::new(info).weak());
+                            if ui.small_button("Cancelar").clicked() {
+                                self.send(Cmd::CancelTransfer);
+                            }
+                        });
+                    }
+                    TransferState::Done => {
+                        ui.horizontal(|ui| {
+                            let what = format!(
+                                "✓ {} arquivo{} ({}) {}",
+                                t.files_total,
+                                if t.files_total == 1 { "" } else { "s" },
+                                human(t.total),
+                                if t.sending { "enviados" } else { "recebidos" }
+                            );
+                            ui.label(RichText::new(what).color(GREEN));
+                            if let Some(dest) = &t.dest
+                                && ui.small_button("Abrir pasta").clicked()
+                            {
+                                crate::files::open_folder(
+                                    std::path::Path::new(dest),
+                                    t.first.as_deref().map(std::path::Path::new),
+                                );
+                            }
+                        });
+                    }
+                    TransferState::Failed(err) => {
+                        ui.label(RichText::new(format!("A cópia falhou: {err}")).color(RED_LIGHT));
+                    }
+                    TransferState::Cancelled => {
+                        ui.label(RichText::new("Cópia cancelada.").weak());
+                    }
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("Arquivos recebidos:");
+                match &f.save_dir {
+                    Some(dir) => {
+                        ui.label(RichText::new(dir).monospace());
+                        if ui.small_button("Perguntar sempre").clicked() {
+                            self.send(Cmd::SetSaveDir(None));
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new("pergunta onde salvar").weak());
+                        if ui
+                            .small_button("Usar uma pasta fixa…")
+                            .on_hover_text("Os arquivos vão direto para ela, sem perguntar")
+                            .clicked()
+                        {
+                            self.send(Cmd::ChooseSaveDir);
+                        }
+                    }
+                }
+            });
+        });
     }
 
     fn network(&mut self, ui: &mut egui::Ui, s: &State) {
