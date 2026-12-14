@@ -194,11 +194,100 @@ WantedBy=graphical-session.target
         )
     }
 
+    /// Entrada do menu de aplicativos: abre (ou mostra que já está aberto) o Crab.
+    pub fn desktop_entry(exe: &Path) -> String {
+        format!(
+            "[Desktop Entry]
+Type=Application
+Name=Crab
+GenericName=Teclado e mouse compartilhados
+Comment=Use o teclado e o mouse do Windows neste computador
+Exec={exe} open
+Icon=crab
+Terminal=false
+Categories=Utility;
+Keywords=teclado;mouse;keyboard;kvm;deskflow;synergy;windows;
+StartupNotify=false
+",
+            exe = exe.display()
+        )
+    }
+
+    fn desktop_path() -> Result<PathBuf> {
+        Ok(dirs::data_dir()
+            .context("pasta de dados desconhecida")?
+            .join("applications/crab.desktop"))
+    }
+
+    fn icon_path() -> Result<PathBuf> {
+        Ok(dirs::data_dir()
+            .context("pasta de dados desconhecida")?
+            .join("icons/hicolor/scalable/apps/crab.svg"))
+    }
+
+    /// Põe o Crab no menu de aplicativos (busca por "crab", "teclado", "mouse").
+    fn install_menu_entry(exe: &Path) -> Result<()> {
+        let icon = icon_path()?;
+        std::fs::create_dir_all(icon.parent().unwrap())?;
+        std::fs::write(&icon, crate::brand::SVG)?;
+        let desktop = desktop_path()?;
+        std::fs::create_dir_all(desktop.parent().unwrap())?;
+        std::fs::write(&desktop, desktop_entry(exe))?;
+        refresh_menu();
+        println!("Atalho no menu de aplicativos: {}", desktop.display());
+        Ok(())
+    }
+
+    /// Avisa o menu do KDE (e os outros) que há entrada nova. Falhar aqui não importa.
+    fn refresh_menu() {
+        for cmd in [
+            &["kbuildsycoca6", "--noincremental"][..],
+            &["update-desktop-database", "-q"][..],
+        ] {
+            let mut c = std::process::Command::new(cmd[0]);
+            c.args(&cmd[1..]);
+            if cmd[0] == "update-desktop-database"
+                && let Ok(p) = desktop_path()
+                && let Some(dir) = p.parent()
+            {
+                c.arg(dir);
+            }
+            let _ = c
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    /// `crab open`: o que o atalho do menu faz. Com o serviço instalado, liga-o (se já estiver
+    /// ligado, só avisa onde o Crab está). Sem serviço, roda o cliente aqui mesmo.
+    pub fn open() -> Result<bool> {
+        if !unit_path()?.exists() {
+            return Ok(false);
+        }
+        let active = std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", "crab.service"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if active {
+            crate::linux::client::notify(
+                "Crab",
+                "O Crab já está rodando: o caranguejo fica na bandeja, ao lado do relógio.",
+            );
+        } else {
+            systemctl(&["start", "crab.service"])?;
+        }
+        Ok(true)
+    }
+
     pub fn install() -> Result<()> {
         let dest = dirs::home_dir()
             .context("HOME desconhecida")?
             .join(".local/bin/crab");
         let exe = super::copy_self(&dest)?;
+        if let Err(err) = install_menu_entry(&exe) {
+            println!("Sem atalho no menu de aplicativos: {err:#}");
+        }
         let path = unit_path()?;
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(&path, unit(&exe)).with_context(|| format!("{}", path.display()))?;
@@ -229,6 +318,10 @@ WantedBy=graphical-session.target
     pub fn uninstall() -> Result<()> {
         let path = unit_path()?;
         let _ = systemctl(&["disable", "--now", "crab.service"]);
+        for extra in [desktop_path(), icon_path()].into_iter().flatten() {
+            let _ = std::fs::remove_file(extra);
+        }
+        refresh_menu();
         match std::fs::remove_file(&path) {
             Ok(()) => println!("Serviço removido."),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("Não estava instalado."),
@@ -255,6 +348,14 @@ WantedBy=graphical-session.target
     #[cfg(test)]
     mod tests {
         #[test]
+        fn atalho_do_menu_abre_o_crab() {
+            let d = super::desktop_entry(std::path::Path::new("/home/x/.local/bin/crab"));
+            assert!(d.contains("Exec=/home/x/.local/bin/crab open"));
+            assert!(d.contains("Icon=crab"));
+            assert!(d.contains("Name=Crab"));
+        }
+
+        #[test]
         fn unit_roda_o_cliente_e_reinicia() {
             let u = super::unit(std::path::Path::new("/home/x/.local/bin/crab"));
             assert!(u.contains("ExecStart=/home/x/.local/bin/crab client"));
@@ -275,6 +376,8 @@ mod imp {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use imp::open;
 pub use imp::{install, uninstall};
 #[cfg(any(windows, target_os = "linux"))]
 pub use imp::{is_enabled, set_enabled};

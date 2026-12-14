@@ -47,6 +47,9 @@ enum Command {
     Install,
     /// Desliga o início automático.
     Uninstall,
+    /// Abre o Crab (o que o atalho do menu de aplicativos faz).
+    #[cfg(target_os = "linux")]
+    Open,
     /// Fase 0: abre a sessão do portal, digita uma tecla e testa o clipboard.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -136,6 +139,16 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Install => autostart::install(),
+        #[cfg(target_os = "linux")]
+        Command::Open => {
+            if autostart::open()? {
+                return Ok(());
+            }
+            // Sem serviço instalado: o atalho vira o próprio cliente.
+            let control = linux::client::Control::new();
+            linux::tray::spawn(control.clone()).await;
+            linux::client::run(&cfg.client, control).await
+        }
         Command::Uninstall => autostart::uninstall(),
         #[cfg(target_os = "linux")]
         Command::Probe(args) => probe::run(args).await,
