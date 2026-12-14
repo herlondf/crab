@@ -53,6 +53,8 @@ pub struct State {
     pub latency_ms: Option<u32>,
     /// A rede deste computador e a qualidade da conexão.
     pub net: Option<NetView>,
+    /// Arquivos: se dá para enviar, a cópia em andamento e a pasta fixa.
+    pub files: Option<FilesView>,
     /// Servidor no Windows: roda como administrador? (Sem isso, programas elevados ficam
     /// sem teclado e mouse compartilhados.) `None` fora do Windows.
     pub elevated: Option<bool>,
@@ -60,6 +62,15 @@ pub struct State {
     pub update_available: Option<String>,
     /// Andamento ou erro da atualização.
     pub update_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilesView {
+    /// O outro computador está conectado e entende arquivos.
+    pub available: bool,
+    pub transfer: Option<crate::files::TransferView>,
+    /// "Usar sempre esta pasta"; `None`: perguntar a cada vez.
+    pub save_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -109,6 +120,17 @@ pub enum Cmd {
     /// Linux: reconectar o Wi-Fi para valer a mudança.
     NetReconnect,
     Quit,
+    // Novos comandos sempre no fim: a posição é o número no fio (versões diferentes da
+    // janela e do serviço continuam se entendendo).
+    /// Escolher arquivos e mandar ao outro computador.
+    SendFiles,
+    /// Mandar estes arquivos (caminhos absolutos; `crab enviar`).
+    SendPaths(Vec<String>),
+    CancelTransfer,
+    /// Pasta fixa para os arquivos recebidos (`None`: perguntar sempre).
+    SetSaveDir(Option<String>),
+    /// Escolher a pasta fixa pelo seletor.
+    ChooseSaveDir,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -366,6 +388,7 @@ mod tests {
             autostart: Some(true),
             latency_ms: Some(4),
             net: None,
+            files: None,
             elevated: Some(true),
             update_available: Some("0.5.0".into()),
             update_status: None,

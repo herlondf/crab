@@ -254,18 +254,30 @@ pub async fn serve(
 impl Server {
     async fn handle(&self, tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor) -> Result<()> {
         tcp.set_nodelay(true)?;
-        let _ = socket2::SockRef::from(&tcp).set_send_buffer_size(SEND_BUFFER);
         let peer_addr = tcp.peer_addr()?;
-        let tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
+        let mut tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
             .await
             .context("TLS demorou demais")??;
         let fingerprint = tls::peer_fingerprint(tls.get_ref().1)?;
-        let (rd, mut wr) = tokio::io::split(tls);
-        let mut rd = rd;
 
-        let hello = timeout(HANDSHAKE_TIMEOUT, proto::read_msg(&mut rd))
+        let hello = timeout(HANDSHAKE_TIMEOUT, proto::read_msg(&mut tls))
             .await
             .context("o cliente não mandou Hello")??;
+        // Conexão de dados (arquivos): só de quem já está pareado.
+        if let Some(Msg::DataOpen {
+            offer,
+            client_sends,
+        }) = hello
+        {
+            if Peers::load()?.client(&fingerprint).is_none() {
+                bail!("conexão de dados de um computador não pareado");
+            }
+            debug!(%peer_addr, client_sends, "conexão de dados");
+            return crate::files::serve_data(&mut tls, offer, client_sends).await;
+        }
+        // Buffer de envio pequeno só na conexão do teclado e do mouse.
+        let _ = socket2::SockRef::from(tls.get_ref().0).set_send_buffer_size(SEND_BUFFER);
+        let (rd, mut wr) = tokio::io::split(tls);
         let Some(Msg::Hello {
             version,
             name,
@@ -298,7 +310,7 @@ impl Server {
         proto::write_msg(
             &mut wr,
             &Msg::Welcome {
-                version: proto::VERSION,
+                version: proto::FEATURES,
                 name: self.name.clone(),
             },
         )
@@ -321,7 +333,7 @@ impl Server {
         }
         self.control.idle();
 
-        let result = self.session(id, rd, wr, screen, cancel_rx).await;
+        let result = self.session(id, &name, rd, wr, screen, cancel_rx).await;
         info!(%name, "cliente saiu");
         {
             let mut current = self.control.current.lock().unwrap();
@@ -410,6 +422,7 @@ impl Server {
     async fn session<R, W>(
         &self,
         id: u64,
+        peer: &str,
         mut rd: R,
         mut wr: W,
         screen: Rect,
@@ -477,7 +490,18 @@ impl Server {
                         match msg {
                             Some(Ok(Some(Msg::Clipboard { text }))) => {
                                 debug!(bytes = text.len(), "clipboard do cliente");
+                                crate::files::note_text();
                                 self.platform.set_clipboard(text);
+                            }
+                            Some(Ok(Some(Msg::Features))) => {
+                                debug!("o cliente entende arquivos");
+                                crate::files::set_peer(Some(peer));
+                            }
+                            Some(Ok(Some(Msg::FilesOffer { id, names, total }))) => {
+                                crate::files::offer_remote(id, names, total);
+                            }
+                            Some(Ok(Some(Msg::PasteFiles { id }))) => {
+                                crate::files::spawn(crate::files::receive_here(id));
                             }
                             Some(Ok(Some(Msg::Ping))) => timeout(WRITE_TIMEOUT, proto::write_msg(&mut wr, &Msg::Pong))
                                 .await
@@ -524,6 +548,7 @@ impl Server {
         self.control.net.cancel_test();
         if self.session.load(Ordering::SeqCst) == id {
             self.platform.set_client(None);
+            crate::files::set_peer(None);
         }
         result
     }
@@ -561,6 +586,7 @@ impl crate::service::Backend for Control {
             autostart: autostart_state(),
             latency_ms: current.as_ref().and(self.latency.ms()),
             net: Some(ipc::NetView::now(&self.net)),
+            files: Some(crate::files::ipc_view()),
             elevated: elevated_state(),
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
@@ -568,7 +594,7 @@ impl crate::service::Backend for Control {
     }
 
     fn handle(&self, cmd: Cmd) {
-        if crate::netopt::handle(&cmd, &self.net) {
+        if crate::netopt::handle(&cmd, &self.net) || crate::files::handle(&cmd) {
             return;
         }
         match cmd {
@@ -614,7 +640,12 @@ impl crate::service::Backend for Control {
             | Cmd::NetTest
             | Cmd::NetOptimize
             | Cmd::NetRestore
-            | Cmd::NetReconnect => {}
+            | Cmd::NetReconnect
+            | Cmd::SendFiles
+            | Cmd::SendPaths(_)
+            | Cmd::CancelTransfer
+            | Cmd::SetSaveDir(_)
+            | Cmd::ChooseSaveDir => {}
         }
     }
 }

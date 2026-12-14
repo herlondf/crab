@@ -20,6 +20,17 @@ pub struct Config {
     #[serde(default)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
     pub client: ClientConfig,
+    #[serde(default)]
+    pub files: FilesConfig,
+}
+
+/// Arquivos recebidos.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FilesConfig {
+    /// Pasta fixa ("usar sempre esta pasta"). Sem ela, o Crab pergunta a cada vez.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

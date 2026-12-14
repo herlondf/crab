@@ -171,6 +171,7 @@ mod tests {
                 autostart: None,
                 latency_ms: None,
                 net: None,
+                files: None,
                 elevated: None,
                 update_available: None,
                 update_status: None,

@@ -171,6 +171,7 @@ impl crate::service::Backend for Control {
             autostart: crate::autostart::is_enabled(),
             latency_ms: if connected { self.latency.ms() } else { None },
             net: Some(crate::ipc::NetView::now(&self.net)),
+            files: Some(crate::files::ipc_view()),
             elevated: None,
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
@@ -179,7 +180,7 @@ impl crate::service::Backend for Control {
 
     fn handle(&self, cmd: crate::ipc::Cmd) {
         use crate::ipc::Cmd;
-        if crate::netopt::handle(&cmd, &self.net) {
+        if crate::netopt::handle(&cmd, &self.net) || crate::files::handle(&cmd) {
             return;
         }
         match cmd {
@@ -202,7 +203,12 @@ impl crate::service::Backend for Control {
             | Cmd::NetTest
             | Cmd::NetOptimize
             | Cmd::NetRestore
-            | Cmd::NetReconnect => {}
+            | Cmd::NetReconnect
+            | Cmd::SendFiles
+            | Cmd::SendPaths(_)
+            | Cmd::CancelTransfer
+            | Cmd::SetSaveDir(_)
+            | Cmd::ChooseSaveDir => {}
         }
     }
 }
@@ -233,6 +239,9 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
     info!(screens = ?injector.screens(), "injeção pronta");
     *control.screens.lock().unwrap() = injector.screens();
     let mut clip_changes = clipboard.as_ref().and_then(|c| c.take_changes());
+    // Mensagens de arquivos para o servidor (ofertas, pedidos).
+    let (files_tx, mut files_out) = mpsc::unbounded_channel();
+    crate::files::set_outbox(files_tx);
 
     let mut paused = control.paused.subscribe();
     let mut backoff = Duration::from_millis(500);
@@ -258,6 +267,7 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
                 &injector,
                 clipboard.as_deref(),
                 &mut clip_changes,
+                &mut files_out,
                 &control,
             ) => Some(r),
             _ = paused.wait_for(|p| *p) => None,
@@ -342,6 +352,7 @@ async fn connect_once(
     injector: &Injector,
     clipboard: Option<&TextClipboard>,
     clip_changes: &mut Option<mpsc::UnboundedReceiver<()>>,
+    files_out: &mut mpsc::UnboundedReceiver<Msg>,
     control: &Control,
 ) -> Result<()> {
     let peers = Peers::load()?;
@@ -362,6 +373,11 @@ async fn connect_once(
         .await
         .context("TLS demorou demais")??;
     let server_fp = tls::peer_fingerprint(tls.get_ref().1)?;
+    let link = DataLink {
+        addr,
+        config: identity.client_config()?,
+        fingerprint: server_fp.clone(),
+    };
     if let Some(pinned) = &peers.server
         && pinned.fingerprint != server_fp
     {
@@ -406,8 +422,8 @@ async fn connect_once(
             .await
             .context("o pareamento não foi confirmado a tempo")??;
     }
-    let server_name = match reply {
-        Some(Msg::Welcome { name, .. }) => name,
+    let (server_name, features) = match reply {
+        Some(Msg::Welcome { name, version }) => (name, version),
         Some(Msg::Rejected { reason }) => return Err(Rejected(reason).into()),
         other => bail!("resposta inesperada do servidor: {other:?}"),
     };
@@ -422,6 +438,13 @@ async fn connect_once(
         info!(server = %server_name, "pareado");
     }
     info!(server = %server_name, %addr, "conectado");
+    // Arquivos só com servidor que entende (Crab antigo derrubaria a conexão).
+    while files_out.try_recv().is_ok() {} // pedidos de antes da conexão não valem
+    let files_ok = features >= proto::FEATURES;
+    if files_ok {
+        proto::write_msg(&mut wr, &Msg::Features).await?;
+        crate::files::set_peer(Some(&server_name));
+    }
     control.status.send_replace(Status::Connected {
         peer: server_name.clone(),
     });
@@ -498,6 +521,21 @@ async fn connect_once(
                                     clipboard.write(text).await?;
                                 }
                             }
+                            Msg::FilesOffer { id, names, total } => {
+                                crate::files::offer_remote(id, names, total);
+                            }
+                            Msg::PasteFiles { id } => {
+                                let link = link.clone();
+                                tokio::spawn(async move {
+                                    crate::files::fetch(id, |sends| link.open(id, sends)).await;
+                                });
+                            }
+                            Msg::Pull { id } => {
+                                let link = link.clone();
+                                tokio::spawn(async move {
+                                    crate::files::push(id, |sends| link.open(id, sends)).await;
+                                });
+                            }
                             other => apply(injector, other)?,
                         }
                     }
@@ -512,7 +550,19 @@ async fn connect_once(
                     }
                 } => {
                     if let Some(clipboard) = clipboard {
-                        match clipboard.read().await {
+                        // Arquivos copiados: vai só a oferta (o servidor decide o Ctrl+V).
+                        let files = if files_ok {
+                            clipboard.read_files().await.unwrap_or_else(|err| {
+                                warn!(%err, "não deu para ler os arquivos copiados");
+                                Vec::new()
+                            })
+                        } else {
+                            Vec::new()
+                        };
+                        if !files.is_empty() {
+                            let msg = tokio::task::spawn_blocking(move || crate::files::offer_local(files)).await?;
+                            proto::write_msg(&mut wr, &msg).await?;
+                        } else { match clipboard.read().await {
                             Ok(Some(text)) if !text.is_empty() => {
                                 let text = proto::clip_text(&text).to_owned();
                                 debug!(bytes = text.len(), "clipboard para o servidor");
@@ -520,8 +570,11 @@ async fn connect_once(
                             }
                             Ok(_) => {}
                             Err(err) => warn!(%err, "não deu para ler o clipboard"),
-                        }
+                        } }
                     }
+                }
+                Some(msg) = files_out.recv() => {
+                    proto::write_msg(&mut wr, &msg).await?;
                 }
                 _ = ping.tick() => {
                     if last_seen.elapsed() > DEAD_AFTER {
@@ -545,7 +598,46 @@ async fn connect_once(
     reader.abort();
     control.latency.clear();
     control.net.cancel_test();
+    crate::files::set_peer(None);
     result
+}
+
+/// Como abrir uma conexão de dados (arquivos) com o servidor da sessão.
+#[derive(Clone)]
+struct DataLink {
+    addr: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    fingerprint: String,
+}
+
+impl DataLink {
+    async fn open(
+        &self,
+        offer: u64,
+        client_sends: bool,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr))
+            .await
+            .context("o servidor não respondeu")??;
+        tcp.set_nodelay(true)?;
+        let connector = tokio_rustls::TlsConnector::from(self.config.clone());
+        let mut tls = timeout(CONNECT_TIMEOUT, connector.connect(tls::server_name(), tcp))
+            .await
+            .context("TLS demorou demais")??;
+        anyhow::ensure!(
+            tls::peer_fingerprint(tls.get_ref().1)? == self.fingerprint,
+            "o certificado do servidor mudou"
+        );
+        proto::write_msg(
+            &mut tls,
+            &Msg::DataOpen {
+                offer,
+                client_sends,
+            },
+        )
+        .await?;
+        Ok(tls)
+    }
 }
 
 fn apply(injector: &Injector, msg: Msg) -> Result<()> {

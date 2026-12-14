@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
@@ -6,6 +6,7 @@ mod autostart;
 mod brand;
 mod config;
 mod discovery;
+mod files;
 mod gui;
 mod ipc;
 #[cfg_attr(not(windows), allow(dead_code))] // usado pelo hook do Windows
@@ -54,6 +55,11 @@ enum Command {
     Gui,
     /// Mostra a placa de rede escolhida, o certificado e os pares.
     Info,
+    /// Envia arquivos ou pastas ao outro computador (ele pergunta onde salvar).
+    Enviar {
+        #[arg(required = true)]
+        caminhos: Vec<std::path::PathBuf>,
+    },
     /// A rede deste computador e a qualidade da conexão (pelo Crab que está rodando).
     Rede {
         /// Roda o teste de 30 s.
@@ -217,12 +223,14 @@ async fn run(command: Command) -> Result<()> {
             }
             if dry_run {
                 let control = linux::client::Control::new(&cfg.client);
+                service::spawn(control.clone(), control.status.subscribe());
                 return linux::client::run(control, true).await;
             }
             run_client(&cfg).await
         }
         Command::Info => info(&cfg),
         Command::Rede { testar, otimizar } => rede(testar, otimizar).await,
+        Command::Enviar { caminhos } => enviar(caminhos).await,
         Command::Unpair => {
             let mut peers = config::Peers::load()?;
             let n = peers.clients.len() + peers.server.is_some() as usize;
@@ -303,6 +311,7 @@ async fn run_server(cfg: Config, _args: ServerArgs) -> Result<()> {
 async fn run_server(cfg: Config, args: ServerArgs) -> Result<()> {
     tracing::warn!("fora do Windows o servidor é só uma demonstração para testar o cliente");
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    files::set_outbox(tx.clone());
     let platform = std::sync::Arc::new(server::demo::Demo::new(tx, args.text, args.yes));
     let control = server::Control::new(&cfg.server);
     service::spawn(control.clone(), control.status());
@@ -447,4 +456,77 @@ async fn rede(testar: bool, otimizar: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `crab enviar`: manda pelo Crab que está rodando e mostra o andamento.
+async fn enviar(paths: Vec<std::path::PathBuf>) -> Result<()> {
+    use crate::{files::TransferState, ipc::Event};
+    let mut abs = Vec::new();
+    for p in paths {
+        let p = std::fs::canonicalize(&p).with_context(|| format!("{} não existe", p.display()))?;
+        abs.push(p.display().to_string());
+    }
+    let stream = ipc::connect().await?;
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let next_state = async |rd: &mut tokio::io::ReadHalf<_>| -> Result<ipc::State> {
+        loop {
+            match proto::read_frame::<_, Event>(rd).await? {
+                Some(Event::State(s)) => return Ok(*s),
+                Some(_) => {}
+                None => anyhow::bail!("o Crab fechou o canal"),
+            }
+        }
+    };
+    let state = next_state(&mut rd).await?;
+    let files = state
+        .files
+        .context("este Crab não envia arquivos (versão antiga)")?;
+    anyhow::ensure!(
+        files.available,
+        "o outro computador não está conectado ou não recebe arquivos (atualize o Crab dele)"
+    );
+    proto::write_frame(&mut wr, &ipc::Cmd::SendPaths(abs)).await?;
+    println!("Enviado o pedido; o outro computador pergunta onde salvar…");
+    let mut started = false;
+    let mut last = String::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    loop {
+        let s = next_state(&mut rd).await?;
+        let Some(t) = s.files.and_then(|f| f.transfer) else {
+            continue;
+        };
+        if !t.sending {
+            continue;
+        }
+        match t.state {
+            TransferState::Running => {
+                started = true;
+                let line = format!(
+                    "{} de {} ({} de {} arquivos)",
+                    files::human(t.done),
+                    files::human(t.total),
+                    t.files_done,
+                    t.files_total
+                );
+                if line != last {
+                    println!("{line}");
+                    last = line;
+                }
+            }
+            TransferState::Done if started => {
+                println!(
+                    "Pronto: {} arquivos, {}",
+                    t.files_total,
+                    files::human(t.total)
+                );
+                return Ok(());
+            }
+            TransferState::Failed(e) if started => anyhow::bail!("falhou: {e}"),
+            TransferState::Cancelled if started => anyhow::bail!("cancelado"),
+            _ => {}
+        }
+        if !started && std::time::Instant::now() > deadline {
+            anyhow::bail!("o outro computador não buscou os arquivos (cancelou onde salvar?)");
+        }
+    }
 }

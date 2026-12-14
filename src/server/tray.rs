@@ -114,6 +114,7 @@ fn run(control: Arc<Control>) -> Result<()> {
         None,
     );
     let open_item = MenuItem::with_id("open", "Abrir o Crab", true, None);
+    let send_item = MenuItem::with_id("send", "Enviar arquivos…", true, None);
     // Aparece com texto quando há versão nova; sem ela fica desabilitado.
     let update_item = MenuItem::with_id("update", "O Crab está atualizado", false, None);
     let log = MenuItem::with_id("log", "Abrir o log", true, None);
@@ -124,6 +125,7 @@ fn run(control: Arc<Control>) -> Result<()> {
         &open_item,
         &update_item,
         &status_item,
+        &send_item,
         &PredefinedMenuItem::separator(),
         &side_menu,
         &key_menu,
@@ -273,6 +275,7 @@ impl Ui {
                     self.autostart.set_checked(autostart::is_enabled());
                 }
                 "open" => crate::gui::spawn_window(),
+                "send" => crate::files::spawn(crate::files::pick_and_send()),
                 "update" => crate::update::start_update(),
                 "log" => open_log(),
                 "folder" => {

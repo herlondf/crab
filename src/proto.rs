@@ -10,6 +10,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Sobe quando uma mudança quebra a compatibilidade entre versões.
 pub const VERSION: u16 = 1;
 
+/// Vai no `Welcome`: a partir de 2 o servidor entende arquivos (`FilesOffer` e companhia). O
+/// cliente continua mandando `VERSION` no `Hello`, para não ser recusado por servidor antigo.
+pub const FEATURES: u16 = 2;
+
 /// Porta TCP padrão.
 pub const PORT: u16 = 24801;
 
@@ -116,6 +120,30 @@ pub enum Msg {
 
     Ping,
     Pong,
+
+    // ---- Arquivos (só entre lados com `FEATURES` >= 2; ver `files.rs`)
+    /// O cliente entende arquivos (resposta ao `Welcome` com `FEATURES` >= 2).
+    Features,
+    /// Arquivos copiados de um lado: só os nomes e o tamanho; o conteúdo vai por outra conexão.
+    FilesOffer {
+        id: u64,
+        names: Vec<String>,
+        /// Total em bytes (0: desconhecido).
+        total: u64,
+    },
+    /// Quem recebe pergunta onde salvar e busca a oferta `id` (Ctrl+V ou "Enviar arquivos").
+    PasteFiles {
+        id: u64,
+    },
+    /// Servidor → cliente: abra uma conexão de dados e mande a oferta `id`.
+    Pull {
+        id: u64,
+    },
+    /// Primeira mensagem de uma conexão de dados, no lugar do `Hello`.
+    DataOpen {
+        offer: u64,
+        client_sends: bool,
+    },
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &Msg) -> Result<()> {
