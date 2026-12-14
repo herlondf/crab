@@ -9,7 +9,7 @@ use ksni::{
     menu::{CheckmarkItem, MenuItem, StandardItem},
 };
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::warn;
 
 use super::client::Control;
 use crate::{
@@ -19,6 +19,7 @@ use crate::{
 };
 
 enum Action {
+    Open,
     TogglePause,
     Forget,
     ToggleAutostart,
@@ -75,6 +76,10 @@ impl ksni::Tray for Tray {
         ksni::Category::Hardware
     }
 
+    fn activate(&mut self, _x: i32, _y: i32) {
+        let _ = self.actions.send(Action::Open);
+    }
+
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         pixmaps(self.status.icon())
     }
@@ -94,6 +99,13 @@ impl ksni::Tray for Tray {
             })
         };
         let mut items: Vec<MenuItem<Self>> = vec![
+            StandardItem {
+                label: "Abrir o Crab".into(),
+                icon_name: "crab".into(),
+                activate: send(|| Action::Open),
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: self.status.text(),
                 enabled: false,
@@ -165,7 +177,7 @@ fn paired_name() -> Option<String> {
 }
 
 /// Rodando como serviço do systemd?
-fn under_systemd() -> bool {
+pub fn under_systemd() -> bool {
     std::env::var_os("INVOCATION_ID").is_some()
 }
 
@@ -203,19 +215,14 @@ pub async fn spawn(control: Arc<Control>) {
                     }).await;
                 }
                 Some(action) = actions.recv() => match action {
+                    Action::Open => crate::gui::spawn_window(),
                     Action::TogglePause => {
                         let now = !*control.paused.borrow();
                         control.paused.send_replace(now);
                         handle.update(|t| t.paused = now).await;
                     }
                     Action::Forget => {
-                        match Peers::load().and_then(|mut p| { p.server = None; p.save() }) {
-                            Ok(()) => {
-                                info!("servidor esquecido pela bandeja");
-                                control.reconnect.notify_one();
-                            }
-                            Err(err) => warn!("não deu para esquecer: {err:#}"),
-                        }
+                        control.forget_server();
                         handle.update(|t| t.paired = None).await;
                     }
                     Action::ToggleAutostart => {
@@ -228,16 +235,7 @@ pub async fn spawn(control: Arc<Control>) {
                         handle.update(|t| t.autostart = now).await;
                     }
                     Action::OpenLog => open_log(),
-                    Action::Quit => {
-                        info!("saindo pela bandeja");
-                        if under_systemd() {
-                            // Sem isso o systemd reiniciaria o serviço (Restart=always).
-                            let _ = std::process::Command::new("systemctl")
-                                .args(["--user", "stop", "crab.service"])
-                                .spawn();
-                        }
-                        std::process::exit(0);
-                    }
+                    Action::Quit => control.quit(),
                 },
             }
         }

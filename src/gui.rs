@@ -1,0 +1,885 @@
+//! A janela do Crab (`crab gui`), no espírito da do Deskflow.
+//!
+//! É um processo à parte que conversa com o serviço pelo canal local ([`crate::ipc`]): abre e
+//! fecha à vontade sem mexer na conexão. Uma thread cuida do canal (e reconecta sozinha);
+//! a interface só lê o [`Model`] e manda [`Cmd`].
+
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::Result;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect as ERect, RichText,
+    Sense, Stroke, StrokeKind, TextureHandle, Vec2,
+};
+use tokio::sync::mpsc;
+
+use crate::{
+    brand::{Icon, Status},
+    config::Side,
+    ipc::{self, Cmd, Event, Role, State},
+    proto::{Rect, read_frame, write_frame},
+};
+
+const RED: Color32 = Color32::from_rgb(0xDE, 0x51, 0x53);
+const RED_LIGHT: Color32 = Color32::from_rgb(0xFC, 0x5B, 0x5D);
+const GREEN: Color32 = Color32::from_rgb(0x3F, 0xB9, 0x50);
+const AMBER: Color32 = Color32::from_rgb(0xF5, 0xA6, 0x23);
+const GRAY: Color32 = Color32::from_rgb(0x8B, 0x94, 0x9E);
+const LOG_KEEP: usize = 2000;
+
+const KEYS: [&str; 7] = [
+    "ScrollLock",
+    "Pause",
+    "PrintScreen",
+    "Insert",
+    "RightCtrl",
+    "F13",
+    "F24",
+];
+
+#[derive(Default)]
+struct Model {
+    connected: bool,
+    state: Option<State>,
+    log: VecDeque<String>,
+}
+
+pub fn run() -> Result<()> {
+    let model = Arc::new(Mutex::new(Model::default()));
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::default();
+
+    {
+        let model = model.clone();
+        let ctx_slot = ctx_slot.clone();
+        std::thread::Builder::new()
+            .name("crab-gui-ipc".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                rt.block_on(channel(model, cmd_rx, ctx_slot));
+            })?;
+    }
+
+    let icon = egui::IconData {
+        rgba: Icon::On.rgba(64).to_vec(),
+        width: 64,
+        height: 64,
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Crab")
+            .with_app_id("crab")
+            .with_inner_size([820.0, 660.0])
+            .with_min_inner_size([620.0, 480.0])
+            .with_icon(Arc::new(icon)),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Crab",
+        options,
+        Box::new(move |cc| {
+            *ctx_slot.lock().unwrap() = Some(cc.egui_ctx.clone());
+            style(&cc.egui_ctx);
+            Ok(Box::new(App::new(&cc.egui_ctx, model, cmd_tx)))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("não deu para abrir a janela: {e}"))
+}
+
+/// Mantém a conexão com o serviço e põe o que chega no modelo.
+async fn channel(
+    model: Arc<Mutex<Model>>,
+    mut cmds: mpsc::UnboundedReceiver<Cmd>,
+    ctx_slot: Arc<Mutex<Option<egui::Context>>>,
+) {
+    let repaint = || {
+        if let Some(ctx) = ctx_slot.lock().unwrap().as_ref() {
+            ctx.request_repaint();
+        }
+    };
+    loop {
+        let Ok(stream) = ipc::connect().await else {
+            model.lock().unwrap().connected = false;
+            repaint();
+            // Comandos feitos sem conexão não valem.
+            while cmds.try_recv().is_ok() {}
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            continue;
+        };
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        {
+            let mut m = model.lock().unwrap();
+            m.connected = true;
+            m.log.clear();
+        }
+        repaint();
+
+        let (ev_tx, mut events) = mpsc::unbounded_channel();
+        let reader = tokio::spawn(async move {
+            while let Ok(Some(ev)) = read_frame::<_, Event>(&mut rd).await {
+                if ev_tx.send(ev).is_err() {
+                    break;
+                }
+            }
+        });
+        loop {
+            tokio::select! {
+                ev = events.recv() => match ev {
+                    Some(Event::State(s)) => {
+                        model.lock().unwrap().state = Some(*s);
+                        repaint();
+                    }
+                    Some(Event::Log(lines)) => {
+                        let mut m = model.lock().unwrap();
+                        for l in lines {
+                            if m.log.len() == LOG_KEEP {
+                                m.log.pop_front();
+                            }
+                            m.log.push_back(l);
+                        }
+                        drop(m);
+                        repaint();
+                    }
+                    None => break,
+                },
+                cmd = cmds.recv() => match cmd {
+                    Some(cmd) => {
+                        if write_frame(&mut wr, &cmd).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => return,
+                },
+            }
+        }
+        reader.abort();
+        model.lock().unwrap().connected = false;
+        repaint();
+    }
+}
+
+fn style(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::System);
+    ctx.all_styles_mut(|s| {
+        s.visuals.selection.bg_fill = RED;
+        s.visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        s.visuals.hyperlink_color = RED_LIGHT;
+        s.spacing.item_spacing = Vec2::new(8.0, 7.0);
+        s.spacing.button_padding = Vec2::new(10.0, 5.0);
+        s.visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+        s.visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+        s.visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+        s.visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    });
+}
+
+struct App {
+    model: Arc<Mutex<Model>>,
+    cmds: mpsc::UnboundedSender<Cmd>,
+    icons: [TextureHandle; 3],
+    /// Campo "endereço fixo" do cliente enquanto o usuário edita.
+    server_edit: Option<String>,
+    log_filter: String,
+    /// Posição do Fedora enquanto é arrastado no editor de disposição.
+    dragging: Option<Pos2>,
+    confirm_quit: bool,
+}
+
+impl App {
+    fn new(
+        ctx: &egui::Context,
+        model: Arc<Mutex<Model>>,
+        cmds: mpsc::UnboundedSender<Cmd>,
+    ) -> Self {
+        let tex = |icon: Icon, name: &str| {
+            let image = egui::ColorImage::from_rgba_unmultiplied([64, 64], icon.rgba(64));
+            ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
+        };
+        Self {
+            model,
+            cmds,
+            icons: [
+                tex(Icon::On, "crab-on"),
+                tex(Icon::Off, "crab-off"),
+                tex(Icon::Pair, "crab-pair"),
+            ],
+            server_edit: None,
+            log_filter: String::new(),
+            dragging: None,
+            confirm_quit: false,
+        }
+    }
+
+    fn send(&self, cmd: Cmd) {
+        let _ = self.cmds.send(cmd);
+    }
+
+    fn icon(&self, status: Option<&Status>) -> &TextureHandle {
+        match status.map(Status::icon) {
+            Some(Icon::On) => &self.icons[0],
+            Some(Icon::Pair) => &self.icons[2],
+            _ => &self.icons[1],
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let (connected, state, log) = {
+            let m = self.model.lock().unwrap();
+            (m.connected, m.state.clone(), m.log.clone())
+        };
+        let state = state.filter(|_| connected);
+
+        egui::Panel::top("cabecalho")
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
+            )
+            .show(ui, |ui| self.header(ui, state.as_ref()));
+
+        egui::Panel::bottom("status")
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(16, 6)),
+            )
+            .show(ui, |ui| status_bar(ui, state.as_ref(), connected));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(16)))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match &state {
+                        None => self.not_running(ui),
+                        Some(s) => {
+                            match s.role {
+                                Role::Server => self.server_view(ui, s),
+                                Role::Client => self.client_view(ui, s),
+                            }
+                            self.preferences(ui, s);
+                            self.log_view(ui, &log);
+                        }
+                    });
+            });
+    }
+}
+
+impl App {
+    fn header(&self, ui: &mut egui::Ui, state: Option<&State>) {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Image::new(self.icon(state.map(|s| &s.status)))
+                    .fit_to_exact_size(Vec2::splat(44.0)),
+            );
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Crab").size(22.0).strong());
+                let sub = match state {
+                    Some(s) => format!(
+                        "Este computador: {} · {}",
+                        s.name,
+                        match s.role {
+                            Role::Server => "Windows, servidor (o teclado e o mouse ficam aqui)",
+                            Role::Client => "Fedora, cliente (usa o teclado e o mouse do Windows)",
+                        }
+                    ),
+                    None => "Um teclado e um mouse para dois computadores".into(),
+                };
+                ui.label(RichText::new(sub).weak());
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(s) = state {
+                    pill(ui, &s.status);
+                }
+            });
+        });
+    }
+
+    fn not_running(&self, ui: &mut egui::Ui) {
+        ui.add_space(40.0);
+        ui.vertical_centered(|ui| {
+            ui.add(egui::Image::new(&self.icons[1]).fit_to_exact_size(Vec2::splat(96.0)));
+            ui.add_space(12.0);
+            ui.label(RichText::new("O Crab não está rodando neste computador.").size(16.0));
+            ui.label(RichText::new("A janela conecta sozinha assim que ele iniciar.").weak());
+            ui.add_space(12.0);
+            if ui
+                .button(RichText::new("Iniciar o Crab").size(15.0))
+                .clicked()
+            {
+                start_service();
+            }
+        });
+    }
+
+    fn server_view(&mut self, ui: &mut egui::Ui, s: &State) {
+        if let Status::Pairing { peer, code } = &s.status {
+            egui::Frame::new()
+                .fill(AMBER.gamma_multiply(0.15))
+                .stroke(Stroke::new(1.5, AMBER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!(
+                            "\"{peer}\" quer usar o teclado e o mouse deste Windows"
+                        ))
+                        .size(15.0)
+                        .strong(),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Código:");
+                        ui.label(RichText::new(code).size(24.0).monospace().strong());
+                    });
+                    ui.label(
+                        RichText::new("Aceite só se o mesmo código aparecer no Fedora.").weak(),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let accept = egui::Button::new(
+                            RichText::new("Aceitar").color(Color32::WHITE).strong(),
+                        )
+                        .fill(RED);
+                        if ui.add(accept).clicked() {
+                            self.send(Cmd::AnswerPairing(true));
+                        }
+                        if ui.button("Recusar").clicked() {
+                            self.send(Cmd::AnswerPairing(false));
+                        }
+                    });
+                });
+            ui.add_space(10.0);
+        }
+        section(ui, "Conexão", |ui| {
+            egui::Grid::new("conexao")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Endereço deste Windows");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&s.address).monospace().strong());
+                        if ui
+                            .small_button("Copiar")
+                            .on_hover_text("Copiar o endereço")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(s.address.clone());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Placa de rede");
+                    ui.label(&s.interface);
+                    ui.end_row();
+                    ui.label("Estado");
+                    ui.label(s.status.text());
+                    ui.end_row();
+                });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "O Fedora acha este Windows sozinho na rede. Se não achar, use o endereço acima no Crab do Fedora.",
+                )
+                .weak(),
+            );
+        });
+
+        section(ui, "Disposição das telas", |ui| {
+            ui.label(
+                RichText::new("Arraste o Fedora para o lado em que ele fica na sua mesa.").weak(),
+            );
+            ui.add_space(4.0);
+            if let Some(side) = self.layout_editor(ui, s) {
+                self.send(Cmd::SetSide(side));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Tecla de troca");
+                let mut key = s.switch_key.clone();
+                egui::ComboBox::from_id_salt("tecla")
+                    .selected_text(&key)
+                    .show_ui(ui, |ui| {
+                        for k in KEYS {
+                            ui.selectable_value(&mut key, k.to_owned(), k);
+                        }
+                    });
+                if key != s.switch_key {
+                    self.send(Cmd::SetSwitchKey(key));
+                }
+                ui.label(RichText::new("troca de computador sem usar o mouse").weak());
+            });
+        });
+
+        section(ui, "Computadores pareados", |ui| {
+            if s.peers.is_empty() {
+                ui.label(
+                    RichText::new("Nenhum ainda. Abra o Crab no Fedora: aqui aparece uma caixa com o código para confirmar.")
+                        .weak(),
+                );
+            }
+            self.peer_rows(ui, &s.peers);
+        });
+    }
+
+    fn client_view(&mut self, ui: &mut egui::Ui, s: &State) {
+        section(ui, "Conexão", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Estado:");
+                ui.label(RichText::new(s.status.text()).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (label, next) = if s.paused {
+                        ("▶  Retomar", false)
+                    } else {
+                        ("⏸  Pausar", true)
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text("Pausado, o teclado e o mouse do Windows não chegam aqui")
+                        .clicked()
+                    {
+                        self.send(Cmd::SetPaused(next));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let auto = s.address == "auto";
+            ui.horizontal(|ui| {
+                ui.label("Servidor");
+                if ui
+                    .radio(
+                        auto && self.server_edit.is_none(),
+                        "Automático (procura na rede)",
+                    )
+                    .clicked()
+                {
+                    self.server_edit = None;
+                    if !auto {
+                        self.send(Cmd::SetServer("auto".into()));
+                    }
+                }
+                let editing = self.server_edit.is_some() || !auto;
+                if ui.radio(editing, "Endereço fixo").clicked() && !editing {
+                    self.server_edit = Some(String::new());
+                }
+            });
+            if self.server_edit.is_some() || !auto {
+                ui.horizontal(|ui| {
+                    let text = self.server_edit.get_or_insert_with(|| {
+                        if auto {
+                            String::new()
+                        } else {
+                            s.address.clone()
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(text)
+                            .hint_text("192.168.0.10 ou 192.168.0.10:24801")
+                            .desired_width(240.0),
+                    );
+                    let value = text.trim().to_owned();
+                    let valid = crate::config::parse_addr(&value).is_ok();
+                    if ui
+                        .add_enabled(valid, egui::Button::new("Aplicar"))
+                        .clicked()
+                    {
+                        let _ = self.cmds.send(Cmd::SetServer(value));
+                        self.server_edit = None;
+                    }
+                });
+            }
+        });
+
+        section(ui, "Servidor pareado", |ui| {
+            if s.peers.is_empty() {
+                ui.label(
+                    RichText::new("Nenhum. Na primeira conexão, confira o código que aparece aqui e no Windows.")
+                        .weak(),
+                );
+            }
+            self.peer_rows(ui, &s.peers);
+        });
+    }
+
+    fn peer_rows(&self, ui: &mut egui::Ui, peers: &[ipc::PeerInfo]) {
+        for p in peers {
+            ui.horizontal(|ui| {
+                let (dot, tip) = if p.connected {
+                    (GREEN, "conectado")
+                } else {
+                    (GRAY, "desconectado")
+                };
+                ui.label(RichText::new("●").color(dot)).on_hover_text(tip);
+                ui.label(RichText::new(&p.name).strong());
+                ui.label(
+                    RichText::new(crate::tls::short(&p.fingerprint))
+                        .monospace()
+                        .weak(),
+                )
+                .on_hover_text(format!("Certificado: {}", p.fingerprint));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .button("Esquecer")
+                        .on_hover_text("Na próxima conexão será preciso parear de novo")
+                        .clicked()
+                    {
+                        self.send(Cmd::Forget(p.fingerprint.clone()));
+                    }
+                });
+            });
+        }
+    }
+
+    fn preferences(&mut self, ui: &mut egui::Ui, s: &State) {
+        section(ui, "Preferências", |ui| {
+            let label = match s.role {
+                Role::Server => "Iniciar com o Windows",
+                Role::Client => "Iniciar com a sessão",
+            };
+            match s.autostart {
+                Some(on) => {
+                    let mut v = on;
+                    if ui.checkbox(&mut v, label).changed() {
+                        self.send(Cmd::SetAutostart(v));
+                    }
+                }
+                None => {
+                    ui.add_enabled(false, egui::Checkbox::new(&mut false, label))
+                        .on_disabled_hover_text(
+                            "Rode `crab install` uma vez para ligar o início automático",
+                        );
+                }
+            }
+            ui.horizontal(|ui| {
+                if self.confirm_quit {
+                    ui.label("Encerrar o Crab neste computador?");
+                    if ui
+                        .button(RichText::new("Encerrar").color(RED_LIGHT))
+                        .clicked()
+                    {
+                        self.send(Cmd::Quit);
+                        self.confirm_quit = false;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        self.confirm_quit = false;
+                    }
+                } else if ui
+                    .button("Encerrar o Crab")
+                    .on_hover_text("Para o Crab aqui. Fechar esta janela não para.")
+                    .clicked()
+                {
+                    self.confirm_quit = true;
+                }
+            });
+        });
+    }
+
+    fn log_view(&mut self, ui: &mut egui::Ui, log: &VecDeque<String>) {
+        section(ui, "Log", |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.log_filter)
+                        .hint_text("Filtrar")
+                        .desired_width(220.0),
+                );
+                if ui.small_button("Copiar tudo").clicked() {
+                    let all: Vec<&str> = log.iter().map(String::as_str).collect();
+                    ui.ctx().copy_text(all.join("\n"));
+                }
+            });
+            let filter = self.log_filter.to_lowercase();
+            egui::Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("log")
+                        .max_height(220.0)
+                        .auto_shrink([false, true])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in log
+                                .iter()
+                                .filter(|l| filter.is_empty() || l.to_lowercase().contains(&filter))
+                            {
+                                let color = if line.contains(" WARN ") {
+                                    Some(AMBER)
+                                } else if line.contains(" ERROR ") {
+                                    Some(RED_LIGHT)
+                                } else {
+                                    None
+                                };
+                                let mut text = RichText::new(line).monospace().size(12.0);
+                                if let Some(c) = color {
+                                    text = text.color(c);
+                                }
+                                ui.label(text);
+                            }
+                        });
+                });
+        });
+    }
+
+    /// Desenha o Windows no meio e o Fedora ao lado; arrastar o Fedora muda o lado.
+    fn layout_editor(&mut self, ui: &mut egui::Ui, s: &State) -> Option<Side> {
+        let width = ui.available_width();
+        let (canvas, painter) = ui.allocate_painter(Vec2::new(width, 230.0), Sense::hover());
+        let canvas = canvas.rect;
+        painter.rect_filled(canvas, CornerRadius::same(8), ui.visuals().extreme_bg_color);
+
+        let tile = |screen: Option<Rect>, max: f32| {
+            let (w, h) = screen.map_or((16.0, 9.0), |r| (r.width as f32, r.height as f32));
+            let k = max / w.max(h);
+            Vec2::new(w * k, h * k)
+        };
+        let win = ERect::from_center_size(canvas.center(), tile(s.local_screen, 150.0));
+        let fed_size = tile(s.peer_screen, 120.0);
+        let gap = 10.0;
+        let place = |side: Side| -> ERect {
+            let c = win.center();
+            let center = match side {
+                Side::Right => Pos2::new(win.right() + gap + fed_size.x / 2.0, c.y),
+                Side::Left => Pos2::new(win.left() - gap - fed_size.x / 2.0, c.y),
+                Side::Top => Pos2::new(c.x, win.top() - gap - fed_size.y / 2.0),
+                Side::Bottom => Pos2::new(c.x, win.bottom() + gap + fed_size.y / 2.0),
+            };
+            ERect::from_center_size(center, fed_size)
+        };
+
+        // Encaixes possíveis. Arrastando, o de destino fica destacado.
+        let target = self.dragging.map(|pos| nearest_side(win, pos));
+        for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
+            let r = place(side).intersect(canvas.shrink(2.0));
+            if Some(side) == target {
+                painter.rect(
+                    r,
+                    CornerRadius::same(6),
+                    RED.gamma_multiply(0.15),
+                    Stroke::new(2.0, RED),
+                    StrokeKind::Inside,
+                );
+            } else if side != s.side || target.is_some() {
+                painter.rect_stroke(
+                    r,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, ui.visuals().weak_text_color().gamma_multiply(0.4)),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+
+        // O Windows.
+        painter.rect(
+            win,
+            CornerRadius::same(6),
+            ui.visuals().widgets.inactive.bg_fill,
+            Stroke::new(1.5, GRAY),
+            StrokeKind::Inside,
+        );
+        screen_label(&painter, win, "Windows", &s.name, ui.visuals().text_color());
+
+        // O Fedora, arrastável.
+        let rest = place(s.side).intersect(canvas.shrink(2.0));
+        let id = ui.scope_id().with("fedora");
+        let resp = ui.interact(rest, id, Sense::drag());
+        let mut chosen = None;
+        let fed = if resp.dragged() {
+            let pos = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or(rest.center());
+            self.dragging = Some(pos);
+            ERect::from_center_size(pos, fed_size)
+        } else {
+            if resp.drag_stopped()
+                && let Some(pos) = self.dragging.take()
+            {
+                chosen = Some(nearest_side(win, pos));
+            }
+            rest
+        };
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(if resp.dragged() {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
+        }
+        let connected = matches!(s.status, Status::Connected { .. });
+        let fill = if connected {
+            RED
+        } else {
+            GRAY.gamma_multiply(0.7)
+        };
+        painter.rect(
+            fed,
+            CornerRadius::same(6),
+            fill,
+            Stroke::new(1.5, fill),
+            StrokeKind::Inside,
+        );
+        let peer = match &s.status {
+            Status::Connected { peer } | Status::Pairing { peer, .. } => peer.as_str(),
+            _ => "desconectado",
+        };
+        screen_label(&painter, fed, "Fedora", peer, Color32::WHITE);
+
+        chosen.filter(|&side| side != s.side)
+    }
+}
+
+fn nearest_side(win: ERect, pos: Pos2) -> Side {
+    let d = pos - win.center();
+    // Normaliza pelo tamanho do Windows, para "em cima" não ganhar só por a tela ser larga.
+    let (nx, ny) = (d.x / win.width(), d.y / win.height());
+    if nx.abs() >= ny.abs() {
+        if nx >= 0.0 { Side::Right } else { Side::Left }
+    } else if ny >= 0.0 {
+        Side::Bottom
+    } else {
+        Side::Top
+    }
+}
+
+fn screen_label(painter: &egui::Painter, r: ERect, title: &str, name: &str, color: Color32) {
+    painter.text(
+        r.center() - Vec2::new(0.0, 8.0),
+        Align2::CENTER_CENTER,
+        title,
+        FontId::proportional(14.0),
+        color,
+    );
+    painter.text(
+        r.center() + Vec2::new(0.0, 10.0),
+        Align2::CENTER_CENTER,
+        name,
+        FontId::proportional(11.0),
+        color.gamma_multiply(0.8),
+    );
+}
+
+fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style())
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(title).size(15.0).strong());
+            ui.add_space(6.0);
+            add(ui);
+        });
+    ui.add_space(10.0);
+}
+
+fn status_color(status: &Status) -> Color32 {
+    match status {
+        Status::Connected { .. } => GREEN,
+        Status::Pairing { .. } => AMBER,
+        Status::Problem(_) => RED_LIGHT,
+        _ => GRAY,
+    }
+}
+
+fn pill(ui: &mut egui::Ui, status: &Status) {
+    let color = status_color(status);
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.18))
+        .stroke(Stroke::new(1.0, color))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.label(RichText::new(format!("● {}", short_status(status))).color(color));
+        });
+}
+
+fn short_status(status: &Status) -> &'static str {
+    match status {
+        Status::Starting => "Iniciando",
+        Status::Waiting { .. } => "Esperando",
+        Status::Searching => "Procurando",
+        Status::Paused => "Pausado",
+        Status::Pairing { .. } => "Pareando",
+        Status::Connected { .. } => "Conectado",
+        Status::Problem(_) => "Problema",
+    }
+}
+
+fn status_bar(ui: &mut egui::Ui, state: Option<&State>, connected: bool) {
+    ui.horizontal(|ui| {
+        match state {
+            Some(s) => {
+                ui.label(RichText::new("●").color(status_color(&s.status)));
+                ui.label(s.status.text());
+            }
+            None if connected => {
+                ui.label("Conectando…");
+            }
+            None => {
+                ui.label(RichText::new("●").color(GRAY));
+                ui.label("O Crab não está rodando");
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let v = state.map_or(env!("CARGO_PKG_VERSION"), |s| s.version.as_str());
+            ui.label(RichText::new(format!("v{v}")).weak());
+        });
+    });
+}
+
+/// Abre a janela num processo próprio (pela bandeja).
+pub fn spawn_window() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("gui")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: sem console, só a janela
+    }
+    if let Err(err) = cmd.spawn() {
+        tracing::warn!("não deu para abrir a janela: {err}");
+    }
+}
+
+/// "Iniciar o Crab" quando a janela não acha o serviço.
+fn start_service() {
+    #[cfg(target_os = "linux")]
+    {
+        let ok = std::process::Command::new("systemctl")
+            .args(["--user", "start", "crab.service"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok && let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .arg("client")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .args(["server", "--background"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .spawn();
+        }
+    }
+}

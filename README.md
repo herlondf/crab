@@ -53,35 +53,43 @@ Para ficar ligado sempre, feche os dois e rode em cada máquina:
 crab install
 ```
 
-- Windows: copia para `%LOCALAPPDATA%\Programs\crab\`, sobe com o login (sem janela) e já
-  inicia. Rodando como administrador, cria a regra do firewall.
+- Windows: copia para `%LOCALAPPDATA%\Programs\crab\`, põe o Crab no menu Iniciar, sobe com
+  o login (sem janela) e já inicia. Rodando como administrador, cria a regra do firewall.
 - Fedora: copia para `~/.local/bin/crab`, cria o serviço de usuário `crab.service` e põe o
   Crab no menu de aplicativos (busque por "crab", "teclado" ou "mouse"). Abrir pelo menu liga
-  o serviço; se ele já estiver rodando, avisa que o caranguejo está na bandeja.
+  o serviço, se preciso, e abre a janela.
 
 `crab uninstall` desfaz.
 
 ## Interface
 
-O Crab fica na bandeja dos dois sistemas. O caranguejo mostra o estado:
+### A janela
 
-| Ícone | Estado |
-| --- | --- |
-| Vermelho | Conectado |
-| Cinza | Procurando o servidor (Fedora) ou esperando o Fedora (Windows) |
-| Com ponto âmbar | Pareando: confira o código |
+Abra pelo menu de aplicativos (Fedora), pelo menu Iniciar (Windows) ou clicando no caranguejo
+da bandeja. Ela fala com o Crab que está rodando: fechar a janela não derruba nada.
 
-**Windows** (clique no caranguejo; no Windows 11 ele começa no menu `^` da bandeja):
+**No Windows (servidor):**
 
-- Lado do Fedora (esquerda, direita, em cima, embaixo) e tecla de troca: valem na hora e ficam
-  gravados no `config.toml`.
-- Computadores pareados: esquecer um. Se estiver conectado, cai na hora.
-- Iniciar com o Windows, abrir o log, abrir a pasta de configuração, sair.
+- Conexão: o endereço deste Windows (com botão de copiar), a placa de rede e o estado.
+- **Disposição das telas**: arraste o Fedora para a esquerda, direita, cima ou baixo do
+  Windows. Vale na hora e fica gravado.
+- Tecla de troca (ScrollLock, Pause, ...).
+- **Pareamento**: quando o Fedora pede, aparece um cartão com o código e os botões Aceitar e
+  Recusar (a caixa do Windows também aparece; responder num fecha o outro).
+- Computadores pareados, com Esquecer.
 
-**Fedora** (KDE; no GNOME precisa da extensão AppIndicator):
+**No Fedora (cliente):**
 
-- Pausar: solta o teclado e o mouse do Windows até você retomar.
-- Esquecer o servidor, iniciar com a sessão, abrir o log, sair.
+- Conexão: o estado, Pausar/Retomar e o servidor (automático pela rede ou endereço fixo).
+- Servidor pareado, com Esquecer.
+
+Nos dois: iniciar com o sistema, encerrar o Crab e o **log ao vivo**, com filtro.
+
+### A bandeja
+
+O caranguejo mostra o estado: vermelho conectado, cinza procurando ou esperando, com ponto âmbar
+pareando. O menu tem "Abrir o Crab" e os atalhos mais usados (pausar, lado do Fedora, tecla de
+troca, esquecer, log, sair). No GNOME a bandeja precisa da extensão AppIndicator.
 
 ## Uso
 
@@ -99,6 +107,8 @@ Arrastando algo (botão do mouse apertado), o cursor não troca de máquina.
 | --- | --- |
 | `crab server` | Servidor (Windows). `--client-side left` muda o lado; `--bind` escolhe a placa |
 | `crab client` | Cliente (Fedora). `--server 192.168.0.10` pula a busca por mDNS |
+| `crab gui` | Abre a janela (o Crab precisa estar rodando) |
+| `crab open` | Liga o Crab se estiver parado e abre a janela (é o que os atalhos fazem) |
 | `crab info` | Placas de rede e a escolhida, certificado, pareamentos, caminho da configuração |
 | `crab unpair` | Esquece os pareamentos desta máquina |
 | `crab install` / `uninstall` | Liga ou desliga o início automático |

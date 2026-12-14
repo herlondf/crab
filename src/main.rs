@@ -6,11 +6,15 @@ mod autostart;
 mod brand;
 mod config;
 mod discovery;
+mod gui;
+mod ipc;
 #[cfg_attr(not(windows), allow(dead_code))] // usado pelo hook do Windows
 mod keymap;
+mod logbuf;
 mod netif;
 mod proto;
 mod server;
+mod service;
 mod tls;
 
 #[cfg(target_os = "linux")]
@@ -39,6 +43,8 @@ enum Command {
         #[arg(long)]
         server: Option<String>,
     },
+    /// Abre a janela do Crab.
+    Gui,
     /// Mostra a placa de rede escolhida, o certificado e os pares.
     Info,
     /// Esquece os pareamentos desta máquina.
@@ -47,8 +53,7 @@ enum Command {
     Install,
     /// Desliga o início automático.
     Uninstall,
-    /// Abre o Crab (o que o atalho do menu de aplicativos faz).
-    #[cfg(target_os = "linux")]
+    /// Abre o Crab: liga o serviço se preciso e abre a janela (o que os atalhos fazem).
     Open,
     /// Fase 0: abre a sessão do portal, digita uma tecla e testa o clipboard.
     #[cfg(target_os = "linux")]
@@ -79,6 +84,15 @@ struct ServerArgs {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // A janela precisa da thread principal (exigência do winit); o canal dela roda à parte.
+    match cli.command {
+        Command::Gui => return gui::run(),
+        Command::Open => {
+            autostart::ensure_running();
+            return gui::run();
+        }
+        _ => {}
+    }
     let background = matches!(&cli.command, Command::Server(a) if a.background);
     init_log(background)?;
     tokio::runtime::Builder::new_multi_thread()
@@ -88,21 +102,31 @@ fn main() -> Result<()> {
 }
 
 fn init_log(background: bool) -> Result<()> {
+    use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt};
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Cópia em memória, sem cores, para a janela mostrar ao vivo.
+    let memory = fmt::layer()
+        .with_ansi(false)
+        .with_target(false)
+        .with_timer(fmt::time::ChronoLocal::new("%H:%M:%S".into()))
+        .with_writer(logbuf::MakeWriter);
+    let registry = tracing_subscriber::registry().with(filter).with(memory);
     if background {
         let path = config::data_dir()?.join("crab.log");
         // Mantém só o log da última execução e da anterior.
         let _ = std::fs::rename(&path, path.with_extension("log.old"));
         let file = std::fs::File::create(&path)?;
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
+        registry
+            .with(
+                fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(std::sync::Mutex::new(file)),
+            )
             .init();
         #[cfg(windows)]
         server::windows::detach_console();
     } else {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
+        registry.with(fmt::layer()).init();
     }
     Ok(())
 }
@@ -124,9 +148,7 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(server) = server {
                 cfg.client.server = server;
             }
-            let control = linux::client::Control::new();
-            linux::tray::spawn(control.clone()).await;
-            linux::client::run(&cfg.client, control).await
+            run_client(&cfg).await
         }
         Command::Info => info(&cfg),
         Command::Unpair => {
@@ -139,31 +161,27 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Install => autostart::install(),
-        #[cfg(target_os = "linux")]
-        Command::Open => {
-            if autostart::open()? {
-                return Ok(());
-            }
-            // Sem serviço instalado: o atalho vira o próprio cliente.
-            let control = linux::client::Control::new();
-            linux::tray::spawn(control.clone()).await;
-            linux::client::run(&cfg.client, control).await
-        }
         Command::Uninstall => autostart::uninstall(),
+        Command::Gui | Command::Open => unreachable!("tratados em main"),
         #[cfg(target_os = "linux")]
         Command::Probe(args) => probe::run(args).await,
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn run_client(cfg: &Config) -> Result<()> {
+    let control = linux::client::Control::new(&cfg.client);
+    linux::tray::spawn(control.clone()).await;
+    service::spawn(control.clone(), control.status.subscribe());
+    linux::client::run(control).await
+}
+
 #[cfg(windows)]
 async fn run_server(cfg: Config, _args: ServerArgs) -> Result<()> {
     let (platform, events) = server::windows::start(&cfg.server)?;
-    let control = server::Control::new();
-    server::tray::spawn(
-        control.clone(),
-        cfg.server.client_side,
-        cfg.server.switch_key.clone(),
-    )?;
+    let control = server::Control::new(&cfg.server);
+    server::tray::spawn(control.clone())?;
+    service::spawn(control.clone(), control.status());
     server::serve(&cfg.server, platform, events, control).await
 }
 
@@ -172,7 +190,9 @@ async fn run_server(cfg: Config, args: ServerArgs) -> Result<()> {
     tracing::warn!("fora do Windows o servidor é só uma demonstração para testar o cliente");
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let platform = std::sync::Arc::new(server::demo::Demo::new(tx, args.text, args.yes));
-    server::serve(&cfg.server, platform, rx, server::Control::new()).await
+    let control = server::Control::new(&cfg.server);
+    service::spawn(control.clone(), control.status());
+    server::serve(&cfg.server, platform, rx, control).await
 }
 
 fn info(cfg: &Config) -> Result<()> {

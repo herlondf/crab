@@ -119,6 +119,17 @@ pub enum Msg {
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &Msg) -> Result<()> {
+    write_frame(w, msg).await
+}
+
+/// Lê uma mensagem. `Ok(None)` quando o outro lado fechou a conexão entre mensagens.
+pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Msg>> {
+    read_frame(r).await
+}
+
+/// Escreve qualquer valor no mesmo formato (tamanho + postcard). Usado também pelo canal local
+/// entre a janela e o serviço.
+pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
     let body = postcard::to_stdvec(msg)?;
     if body.len() > MAX_FRAME {
         bail!("mensagem grande demais: {} bytes", body.len());
@@ -131,8 +142,9 @@ pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &Msg) -> Result<()
     Ok(())
 }
 
-/// Lê uma mensagem. `Ok(None)` quando o outro lado fechou a conexão entre mensagens.
-pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Msg>> {
+pub async fn read_frame<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
+    r: &mut R,
+) -> Result<Option<T>> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(_) => {}

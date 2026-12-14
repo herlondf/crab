@@ -3,7 +3,7 @@
 //! Os ícones saem de `scripts/icons.sh` (RGBA cru, sem precisar decodificar nada aqui).
 
 /// Como o Crab está, para o ícone e o texto da bandeja.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // alguns estados são só do cliente
 pub enum Status {
     /// Abrindo (portal, rede).

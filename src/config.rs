@@ -89,7 +89,6 @@ impl Config {
 
 impl Config {
     /// Grava o arquivo inteiro (as opções mudadas pela interface).
-    #[cfg_attr(not(windows), allow(dead_code))] // só a interface do Windows muda opções
     pub fn save(&self) -> Result<()> {
         let path = config_path()?;
         std::fs::create_dir_all(path.parent().context("caminho sem pasta")?)?;
@@ -98,6 +97,17 @@ impl Config {
             toml::to_string_pretty(self)?
         );
         std::fs::write(&path, text).with_context(|| format!("{}", path.display()))
+    }
+}
+
+/// Muda e grava o config.toml (pela interface). Falhar aqui só vai para o log.
+pub fn update(change: impl FnOnce(&mut Config)) {
+    let result = Config::load().and_then(|mut c| {
+        change(&mut c);
+        c.save()
+    });
+    if let Err(err) = result {
+        tracing::warn!("não deu para gravar a configuração: {err:#}");
     }
 }
 
