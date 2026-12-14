@@ -90,6 +90,8 @@ pub struct Control {
     pair_answer: Mutex<Option<oneshot::Sender<bool>>>,
     /// Tempo de ida e volta até o cliente.
     latency: proto::Latency,
+    /// Histórico e teste da rede.
+    net: crate::net::NetStats,
 }
 
 struct Current {
@@ -112,6 +114,7 @@ impl Control {
             current: Mutex::new(None),
             pair_answer: Mutex::new(None),
             latency: Default::default(),
+            net: Default::default(),
         })
     }
 
@@ -442,6 +445,7 @@ impl Server {
         let mut last_seen = Instant::now();
         let mut last_motion = Instant::now() - MOTION_EVERY;
         let mut ping_sent: Option<Instant> = None;
+        let mut probe = tokio::time::interval(crate::net::TEST_PING_EVERY);
         self.control.latency.clear();
         let result: Result<()> = async {
             loop {
@@ -481,6 +485,7 @@ impl Server {
                             Some(Ok(Some(Msg::Pong))) => {
                                 if let Some(sent) = ping_sent.take() {
                                     self.control.latency.record(sent.elapsed());
+                                    self.control.net.record(sent.elapsed());
                                 }
                             }
                             Some(Ok(Some(other))) => debug!(?other, "mensagem ignorada"),
@@ -492,6 +497,15 @@ impl Server {
                         if last_seen.elapsed() > DEAD_AFTER {
                             bail!("o cliente parou de responder");
                         }
+                        if ping_sent.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                            timeout(WRITE_TIMEOUT, proto::write_msg(&mut wr, &Msg::Ping))
+                                .await
+                                .context("o cliente parou de receber (envio travado)")??;
+                            ping_sent = Some(Instant::now());
+                        }
+                    }
+                    // Teste de rede: um ping a cada 50 ms (um por vez).
+                    _ = probe.tick(), if self.control.net.testing() && ping_sent.is_none() => {
                         timeout(WRITE_TIMEOUT, proto::write_msg(&mut wr, &Msg::Ping))
                             .await
                             .context("o cliente parou de receber (envio travado)")??;
@@ -507,6 +521,7 @@ impl Server {
         .await;
 
         reader.abort();
+        self.control.net.cancel_test();
         if self.session.load(Ordering::SeqCst) == id {
             self.platform.set_client(None);
         }
@@ -545,6 +560,7 @@ impl crate::service::Backend for Control {
             paused: false,
             autostart: autostart_state(),
             latency_ms: current.as_ref().and(self.latency.ms()),
+            net: Some(ipc::NetView::now(&self.net)),
             elevated: elevated_state(),
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
@@ -552,6 +568,9 @@ impl crate::service::Backend for Control {
     }
 
     fn handle(&self, cmd: Cmd) {
+        if crate::netopt::handle(&cmd, &self.net) {
+            return;
+        }
         match cmd {
             Cmd::SetSide(side) => self.set_side(side),
             Cmd::SetSwitchKey(key) => {
@@ -590,7 +609,12 @@ impl crate::service::Backend for Control {
                     let _ = tx.send(accept);
                 }
             }
-            Cmd::SetPaused(_) | Cmd::SetServer(_) => {}
+            Cmd::SetPaused(_)
+            | Cmd::SetServer(_)
+            | Cmd::NetTest
+            | Cmd::NetOptimize
+            | Cmd::NetRestore
+            | Cmd::NetReconnect => {}
         }
     }
 }

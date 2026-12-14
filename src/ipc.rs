@@ -51,6 +51,8 @@ pub struct State {
     pub autostart: Option<bool>,
     /// Tempo de ida e volta até o outro lado (média recente), quando conectado.
     pub latency_ms: Option<u32>,
+    /// A rede deste computador e a qualidade da conexão.
+    pub net: Option<NetView>,
     /// Servidor no Windows: roda como administrador? (Sem isso, programas elevados ficam
     /// sem teclado e mouse compartilhados.) `None` fora do Windows.
     pub elevated: Option<bool>,
@@ -58,6 +60,28 @@ pub struct State {
     pub update_available: Option<String>,
     /// Andamento ou erro da atualização.
     pub update_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetView {
+    /// A placa da LAN deste computador.
+    pub link: Option<crate::netopt::LinkInfo>,
+    /// Medidas da última hora.
+    pub hour: crate::net::Summary,
+    pub test: Option<crate::net::TestView>,
+    /// Resultado da última ação (otimizar, restaurar, reconectar).
+    pub action: Option<String>,
+}
+
+impl NetView {
+    pub fn now(stats: &crate::net::NetStats) -> Self {
+        Self {
+            link: crate::netopt::cached(),
+            hour: stats.hour(),
+            test: stats.test_view(),
+            action: crate::netopt::last_action(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,6 +100,14 @@ pub enum Cmd {
     Update,
     /// Windows: pedir administrador (UAC) e reiniciar o servidor elevado.
     Elevate,
+    /// Testar a rede por 30 s.
+    NetTest,
+    /// Otimizar a placa de rede deste computador.
+    NetOptimize,
+    /// Desfazer a otimização.
+    NetRestore,
+    /// Linux: reconectar o Wi-Fi para valer a mudança.
+    NetReconnect,
     Quit,
 }
 
@@ -333,6 +365,7 @@ mod tests {
             paused: false,
             autostart: Some(true),
             latency_ms: Some(4),
+            net: None,
             elevated: Some(true),
             update_available: Some("0.5.0".into()),
             update_status: None,

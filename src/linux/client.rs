@@ -79,6 +79,8 @@ pub struct Control {
     name: String,
     /// Tempo de ida e volta até o servidor.
     latency: crate::proto::Latency,
+    /// Histórico e teste da rede.
+    net: crate::net::NetStats,
     /// Telas deste computador, pelo EIS.
     screens: std::sync::Mutex<Vec<crate::proto::Rect>>,
 }
@@ -92,6 +94,7 @@ impl Control {
             server: watch::Sender::new(cfg.server.clone()),
             name: cfg.name.clone().unwrap_or_else(config::hostname),
             latency: Default::default(),
+            net: Default::default(),
             screens: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -167,6 +170,7 @@ impl crate::service::Backend for Control {
             paused: *self.paused.borrow(),
             autostart: crate::autostart::is_enabled(),
             latency_ms: if connected { self.latency.ms() } else { None },
+            net: Some(crate::ipc::NetView::now(&self.net)),
             elevated: None,
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
@@ -175,6 +179,9 @@ impl crate::service::Backend for Control {
 
     fn handle(&self, cmd: crate::ipc::Cmd) {
         use crate::ipc::Cmd;
+        if crate::netopt::handle(&cmd, &self.net) {
+            return;
+        }
         match cmd {
             Cmd::SetPaused(p) => {
                 self.paused.send_replace(p);
@@ -188,7 +195,14 @@ impl crate::service::Backend for Control {
             }
             Cmd::Quit => self.quit(),
             Cmd::Update => crate::update::start_update(),
-            Cmd::SetSide(_) | Cmd::SetSwitchKey(_) | Cmd::AnswerPairing(_) | Cmd::Elevate => {}
+            Cmd::SetSide(_)
+            | Cmd::SetSwitchKey(_)
+            | Cmd::AnswerPairing(_)
+            | Cmd::Elevate
+            | Cmd::NetTest
+            | Cmd::NetOptimize
+            | Cmd::NetRestore
+            | Cmd::NetReconnect => {}
         }
     }
 }
@@ -429,6 +443,7 @@ async fn connect_once(
     let mut ping_sent: Option<Instant> = None;
     let mut pings = 0u32;
     let mut last_slow_warning: Option<Instant> = None;
+    let mut probe = tokio::time::interval(crate::net::TEST_PING_EVERY);
     let result: Result<()> = async {
         loop {
             tokio::select! {
@@ -461,6 +476,7 @@ async fn connect_once(
                             Msg::Ping => proto::write_msg(&mut wr, &Msg::Pong).await?,
                             Msg::Pong => {
                                 if let Some(sent) = ping_sent.take() {
+                                    control.net.record(sent.elapsed());
                                     let avg = control.latency.record(sent.elapsed());
                                     // A média, não um ping solto; e no máximo um aviso a cada 5 min.
                                     if avg > SLOW_RTT_MS
@@ -511,9 +527,16 @@ async fn connect_once(
                     if last_seen.elapsed() > DEAD_AFTER {
                         bail!("o servidor parou de responder");
                     }
+                    if ping_sent.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                        proto::write_msg(&mut wr, &Msg::Ping).await?;
+                        ping_sent = Some(Instant::now());
+                        pings = pings.wrapping_add(1);
+                    }
+                }
+                // Teste de rede: um ping a cada 50 ms (um por vez).
+                _ = probe.tick(), if control.net.testing() && ping_sent.is_none() => {
                     proto::write_msg(&mut wr, &Msg::Ping).await?;
                     ping_sent = Some(Instant::now());
-                    pings = pings.wrapping_add(1);
                 }
             }
         }
@@ -521,6 +544,7 @@ async fn connect_once(
     .await;
     reader.abort();
     control.latency.clear();
+    control.net.cancel_test();
     result
 }
 

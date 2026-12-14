@@ -21,6 +21,9 @@ pub struct Candidate {
     pub tun: bool,
     pub physical: bool,
     pub gateway: bool,
+    pub wireless: bool,
+    /// Velocidade do link em bit/s, quando o sistema informa.
+    pub speed: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +84,12 @@ pub fn candidates() -> Vec<Candidate> {
                 tun: iface.is_tun(),
                 physical: iface.is_physical(),
                 gateway: iface.gateway.is_some(),
+                wireless: iface.if_type == netdev::interface::types::InterfaceType::Wireless80211
+                    || std::path::Path::new("/sys/class/net")
+                        .join(&iface.name)
+                        .join("wireless")
+                        .exists(),
+                speed: iface.transmit_speed,
             });
         }
     }
@@ -197,6 +206,8 @@ mod tests {
             tun: false,
             physical,
             gateway,
+            wireless: false,
+            speed: None,
         }
     }
 

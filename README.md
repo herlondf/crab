@@ -92,7 +92,16 @@ da bandeja. Ela fala com o Crab que está rodando: fechar a janela não derruba 
 - Conexão: o estado, Pausar/Retomar e o servidor (automático pela rede ou endereço fixo).
 - Servidor pareado, com Esquecer.
 
-Nos dois: iniciar com o sistema, encerrar o Crab e o **log ao vivo**, com filtro.
+Nos dois:
+
+- **Rede**: a placa (Wi-Fi ou cabo, banda e sinal), a economia de energia do Wi-Fi, a latência
+  da última hora e um **teste de 30 s** pela própria conexão do Crab, com um veredito simples.
+  **Otimizar** tira o que faz o mouse travar no Wi-Fi: no Fedora, desliga a economia de energia
+  da placa (e oferece reconectar); no Windows, põe a placa em "Desempenho Máximo" no plano de
+  energia, impede o Windows de desligá-la e baixa a agressividade de roaming das placas Intel.
+  Os valores originais ficam guardados: **Restaurar padrão** desfaz. `crab rede` mostra o mesmo
+  no terminal (`--testar`, `--otimizar`).
+- Iniciar com o sistema, encerrar o Crab e o **log ao vivo**, com filtro.
 
 ### A bandeja
 
@@ -144,7 +153,7 @@ server = "auto"          # ou "192.168.0.10" / "192.168.0.10:24801"
 | `nenhum servidor achado por mDNS` | O servidor está rodando? O firewall do Windows liberou o Crab? Teste com `crab client --server IP` (o IP aparece no log do servidor e em `crab info`) |
 | `o certificado do servidor ... não é o do pareamento` | O servidor foi reinstalado ou trocou de máquina. `crab unpair` no Fedora e conecte de novo |
 | Com o Delphi (ou outro programa aberto como administrador) em foco o Crab para de trocar e o teclado some | O Crab precisa rodar elevado. A janela mostra "O Crab não está rodando como administrador": clique em **Corrigir**. Sem privilégios, o Crab ao menos devolve o foco ao Windows quando um programa elevado ganha o foco |
-| O cursor trava no Fedora | Veja a latência na janela/log. No Wi-Fi, desligue a economia de energia da placa (`nmcli connection modify <rede> 802-11-wireless.powersave 2` e reconecte) ou use cabo |
+| O cursor trava no Fedora | Na seção **Rede** da janela, rode o teste e clique em **Otimizar** nos dois computadores. Se ainda houver picos, use cabo em um deles |
 | Tecla presa ou duplicada | Rode os dois com `RUST_LOG=crab=trace` e compare os eventos `tecla` dos dois lados |
 | O cursor não passa para o Fedora | Veja `client_side`. Com mais de uma tela no Windows, a borda é a da área de todas as telas |
 | Log do servidor em segundo plano | `%LOCALAPPDATA%\crab\crab.log` |

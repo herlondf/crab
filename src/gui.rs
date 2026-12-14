@@ -271,6 +271,7 @@ impl eframe::App for App {
                                 Role::Server => self.server_view(ui, s),
                                 Role::Client => self.client_view(ui, s),
                             }
+                            self.network(ui, s);
                             self.preferences(ui, s);
                             self.log_view(ui, &log);
                         }
@@ -643,6 +644,190 @@ impl App {
                 });
             });
         }
+    }
+
+    fn network(&mut self, ui: &mut egui::Ui, s: &State) {
+        let Some(net) = &s.net else { return };
+        let connected = matches!(s.status, Status::Connected { .. });
+        section(ui, "Rede", |ui| {
+            egui::Grid::new("rede")
+                .num_columns(2)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Placa");
+                    match &net.link {
+                        Some(l) => {
+                            ui.horizontal(|ui| {
+                                ui.label(&l.detail);
+                                if !l.name.is_empty() {
+                                    ui.label(RichText::new(&l.name).weak().monospace());
+                                }
+                            });
+                        }
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("verificando…").weak());
+                            });
+                        }
+                    }
+                    ui.end_row();
+                    if let Some(l) = &net.link
+                        && l.kind == crate::netopt::LinkKind::Wifi
+                        && let Some(ps) = l.power_save
+                    {
+                        ui.label("Economia de energia do Wi-Fi");
+                        if ps {
+                            ui.label(RichText::new("ligada: causa travadas no mouse").color(AMBER));
+                        } else {
+                            ui.label(RichText::new("desligada ✓").color(GREEN));
+                        }
+                        ui.end_row();
+                    }
+                    ui.label("Última hora");
+                    let h = &net.hour;
+                    if h.samples == 0 {
+                        ui.label(RichText::new("sem medidas ainda").weak());
+                    } else {
+                        let text = format!(
+                            "média {:.0} ms · {} pico{} acima de 50 ms",
+                            h.avg_ms,
+                            h.spikes,
+                            if h.spikes == 1 { "" } else { "s" }
+                        );
+                        let bad = h.spikes as f32 > h.samples as f32 * 0.02;
+                        ui.label(if bad {
+                            RichText::new(text).color(AMBER)
+                        } else {
+                            RichText::new(text)
+                        });
+                    }
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let running = matches!(net.test, Some(crate::net::TestView::Running(_)));
+                let button = ui
+                    .add_enabled(
+                        connected && !running,
+                        egui::Button::new("Testar a rede (30 s)"),
+                    )
+                    .on_disabled_hover_text("Conecte os dois computadores para testar");
+                if button.clicked() {
+                    self.send(Cmd::NetTest);
+                }
+                match &net.test {
+                    Some(crate::net::TestView::Running(p)) => {
+                        ui.add(
+                            egui::ProgressBar::new(*p)
+                                .desired_width(180.0)
+                                .show_percentage(),
+                        );
+                    }
+                    Some(crate::net::TestView::Done(r)) if r.samples > 0 => {
+                        let (verdict, color) = if r.spikes == 0 && r.p95_ms < 20.0 {
+                            ("ótima", GREEN)
+                        } else if (r.spikes as f32) < r.samples as f32 * 0.02 {
+                            ("boa, com picos raros", GREEN)
+                        } else {
+                            ("com picos: o mouse trava de vez em quando", AMBER)
+                        };
+                        ui.label(
+                            RichText::new(format!("Rede {verdict}"))
+                                .color(color)
+                                .strong(),
+                        );
+                    }
+                    _ => {}
+                }
+            });
+            if let Some(crate::net::TestView::Done(r)) = &net.test
+                && r.samples > 0
+            {
+                ui.label(
+                    RichText::new(format!(
+                        "{} medidas · média {:.1} ms · 95% abaixo de {:.0} ms · máximo {:.0} ms · {} acima de 50 ms",
+                        r.samples, r.avg_ms, r.p95_ms, r.max_ms, r.spikes
+                    ))
+                    .weak(),
+                );
+            }
+
+            if let Some(l) = &net.link {
+                ui.add_space(6.0);
+                match l.kind {
+                    crate::netopt::LinkKind::Cable => {
+                        ui.label(
+                            RichText::new("Conectado por cabo: o melhor caso para o Crab.").weak(),
+                        );
+                    }
+                    crate::netopt::LinkKind::Wifi if l.issues.is_empty() && !l.needs_reconnect => {
+                        ui.label(RichText::new("✓ Nada a otimizar neste computador.").color(GREEN));
+                        let spiky = |s: &crate::net::Summary| {
+                            s.samples > 0 && s.spikes as f32 > s.samples as f32 * 0.02
+                        };
+                        let test_spiky =
+                            matches!(&net.test, Some(crate::net::TestView::Done(r)) if spiky(r));
+                        if test_spiky || spiky(&net.hour) {
+                            ui.label(
+                                RichText::new(
+                                    "Os picos então vêm do outro computador (otimize na janela do Crab de lá), do roteador ou de interferência no Wi-Fi. Com cabo em um dos dois eles somem.",
+                                )
+                                .color(AMBER),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                if !l.issues.is_empty() {
+                    ui.label("Dá para melhorar neste computador:");
+                    for issue in &l.issues {
+                        ui.label(format!("  • {issue}"));
+                    }
+                    ui.horizontal(|ui| {
+                        let opt = egui::Button::new(
+                            RichText::new("Otimizar").color(Color32::WHITE).strong(),
+                        )
+                        .fill(RED);
+                        if ui.add(opt).clicked() {
+                            self.send(Cmd::NetOptimize);
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Usa um pouco mais de bateria no notebook. Dá para desfazer.",
+                            )
+                            .weak(),
+                        );
+                    });
+                }
+                if l.needs_reconnect {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("A mudança vale quando o Wi-Fi reconectar.").color(AMBER),
+                        );
+                        if ui
+                            .button("Reconectar agora")
+                            .on_hover_text("A rede cai uns 2 segundos")
+                            .clicked()
+                        {
+                            self.send(Cmd::NetReconnect);
+                        }
+                    });
+                }
+                if l.can_restore && ui.small_button("Restaurar padrão").clicked() {
+                    self.send(Cmd::NetRestore);
+                }
+            }
+            if let Some(a) = &net.action {
+                ui.label(RichText::new(a).weak());
+            }
+            ui.label(
+                RichText::new("Cada computador otimiza a própria placa: faça o mesmo na janela do Crab do outro.")
+                    .weak()
+                    .size(11.0),
+            );
+        });
     }
 
     fn preferences(&mut self, ui: &mut egui::Ui, s: &State) {
