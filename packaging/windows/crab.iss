@@ -89,9 +89,12 @@ Filename: "{sys}\cmd.exe"; \
   Check: NeedsFirewallRule; StatusMsg: "Liberando o Crab no firewall..."
 Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open"; \
   Description: "Abrir o Crab agora (para parear com o Fedora)"; Flags: nowait postinstall skipifsilent
-; Instalação silenciosa (atualização): só sobe o servidor de novo.
+; Instalação silenciosa (atualização pelo Crab): sobe o servidor de novo e, com /RELAUNCH=1,
+; abre a janela (crab open também sobe o servidor).
 Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" server --background"; \
-  Flags: nowait runhidden; Check: WizardSilent
+  Flags: nowait runhidden; Check: WizardSilent and not Relaunch
+Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open"; \
+  Flags: nowait runhidden; Check: Relaunch
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM crab.exe"; Flags: runhidden; RunOnceId: "ParaOCrab"
@@ -117,6 +120,11 @@ var
 begin
   Result := not (Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall show rule name=Crab',
     '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0));
+end;
+
+function Relaunch: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
 end;
 
 function HasFirewallRule: Boolean;

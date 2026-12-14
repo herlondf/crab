@@ -149,6 +149,8 @@ mod tests {
                 peers: Vec::new(),
                 paused: false,
                 autostart: None,
+                update_available: None,
+                update_status: None,
             }
         }
 

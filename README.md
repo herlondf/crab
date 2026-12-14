@@ -56,6 +56,18 @@ Pronto. Passe o cursor pela borda da tela do Windows, ou aperte `ScrollLock`.
 
 `crab uninstall` desfaz o `crab install` (nos dois sistemas).
 
+### Atualizações
+
+O Crab procura versão nova no GitHub ao iniciar e a cada 4 horas. Quando há uma, aparece uma
+faixa na janela ("O Crab X está disponível") e um item na bandeja; no Fedora também uma
+notificação. **Atualizar agora** baixa o arquivo da release, confere com o `SHA256SUMS` e
+instala:
+
+- Windows: roda o instalador em silêncio; o Crab fecha por alguns segundos e volta sozinho.
+- Fedora: troca `~/.local/bin/crab` e reinicia o serviço.
+
+Nada é instalado sem você pedir.
+
 ## Interface
 
 ### A janela
@@ -129,6 +141,7 @@ server = "auto"          # ou "192.168.0.10" / "192.168.0.10:24801"
 | --- | --- |
 | `nenhum servidor achado por mDNS` | O servidor está rodando? O firewall do Windows liberou o Crab? Teste com `crab client --server IP` (o IP aparece no log do servidor e em `crab info`) |
 | `o certificado do servidor ... não é o do pareamento` | O servidor foi reinstalado ou trocou de máquina. `crab unpair` no Fedora e conecte de novo |
+| O cursor trava no Fedora | Veja a latência na janela/log. No Wi-Fi, desligue a economia de energia da placa (`nmcli connection modify <rede> 802-11-wireless.powersave 2` e reconecte) ou use cabo |
 | Tecla presa ou duplicada | Rode os dois com `RUST_LOG=crab=trace` e compare os eventos `tecla` dos dois lados |
 | O cursor não passa para o Fedora | Veja `client_side`. Com mais de uma tela no Windows, a borda é a da área de todas as telas |
 | Log do servidor em segundo plano | `%LOCALAPPDATA%\crab\crab.log` |

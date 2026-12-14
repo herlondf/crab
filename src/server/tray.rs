@@ -59,6 +59,7 @@ struct Ui {
     keys: Vec<(String, CheckMenuItem)>,
     peers: Submenu,
     autostart: CheckMenuItem,
+    update: MenuItem,
 }
 
 fn image(icon: Icon) -> Option<TrayImage> {
@@ -113,12 +114,15 @@ fn run(control: Arc<Control>) -> Result<()> {
         None,
     );
     let open_item = MenuItem::with_id("open", "Abrir o Crab", true, None);
+    // Aparece com texto quando há versão nova; sem ela fica desabilitado.
+    let update_item = MenuItem::with_id("update", "O Crab está atualizado", false, None);
     let log = MenuItem::with_id("log", "Abrir o log", true, None);
     let folder = MenuItem::with_id("folder", "Abrir a pasta de configuração", true, None);
     let quit = MenuItem::with_id("quit", "Sair do Crab", true, None);
 
     menu.append_items(&[
         &open_item,
+        &update_item,
         &status_item,
         &PredefinedMenuItem::separator(),
         &side_menu,
@@ -149,6 +153,7 @@ fn run(control: Arc<Control>) -> Result<()> {
         keys,
         peers,
         autostart: autostart_item,
+        update: update_item,
     };
     ui.fill_peers();
 
@@ -181,6 +186,7 @@ fn run(control: Arc<Control>) -> Result<()> {
         }
         // A janela também muda essas opções: as marcas seguem o que está valendo.
         ui.sync_checks(&control);
+        ui.sync_update();
     }
     Ok(())
 }
@@ -205,6 +211,23 @@ impl Ui {
             let label = format!("Esquecer {} ({})", c.name, &tls::short(&c.fingerprint)[..8]);
             let item = MenuItem::with_id(format!("forget:{}", c.fingerprint), label, true, None);
             let _ = self.peers.append(&item);
+        }
+    }
+
+    fn sync_update(&self) {
+        let st = crate::update::state();
+        let (text, enabled) = match (&st.available, &st.status) {
+            (_, Some(status)) if !status.starts_with("A atualização falhou") => {
+                (status.clone(), false)
+            }
+            (Some(v), _) => (format!("Atualizar para o Crab {v}"), true),
+            (None, _) => ("O Crab está atualizado".to_owned(), false),
+        };
+        if self.update.text() != text {
+            self.update.set_text(&text);
+        }
+        if self.update.is_enabled() != enabled {
+            self.update.set_enabled(enabled);
         }
     }
 
@@ -249,6 +272,7 @@ impl Ui {
                     self.autostart.set_checked(autostart::is_enabled());
                 }
                 "open" => crate::gui::spawn_window(),
+                "update" => crate::update::start_update(),
                 "log" => open_log(),
                 "folder" => {
                     if let Ok(path) = config::config_path()

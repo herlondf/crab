@@ -49,6 +49,10 @@ pub struct State {
     pub paused: bool,
     /// `None` se o início automático não estiver instalado.
     pub autostart: Option<bool>,
+    /// Versão nova publicada, se houver.
+    pub update_available: Option<String>,
+    /// Andamento ou erro da atualização.
+    pub update_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,6 +67,8 @@ pub enum Cmd {
     SetAutostart(bool),
     /// Servidor: aceitar (`true`) ou recusar o pareamento em andamento.
     AnswerPairing(bool),
+    /// Baixar e instalar a versão nova.
+    Update,
     Quit,
 }
 
@@ -208,6 +214,8 @@ mod tests {
             }],
             paused: false,
             autostart: Some(true),
+            update_available: Some("0.5.0".into()),
+            update_status: None,
         };
         let (mut a, mut b) = tokio::io::duplex(1 << 16);
         write_frame(&mut a, &Event::State(Box::new(state.clone())))

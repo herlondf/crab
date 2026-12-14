@@ -260,6 +260,12 @@ impl eframe::App for App {
                     .show(ui, |ui| match &state {
                         None => self.not_running(ui),
                         Some(s) => {
+                            // O serviço já está numa versão mais nova (atualizou): reabre a
+                            // janela com o binário novo.
+                            if crate::update::is_newer(&s.version, env!("CARGO_PKG_VERSION")) {
+                                crate::update::reopen_gui();
+                            }
+                            self.update_banner(ui, s);
                             match s.role {
                                 Role::Server => self.server_view(ui, s),
                                 Role::Client => self.client_view(ui, s),
@@ -300,6 +306,74 @@ impl App {
                 }
             });
         });
+    }
+
+    fn update_banner(&self, ui: &mut egui::Ui, s: &State) {
+        if s.update_available.is_none() && s.update_status.is_none() {
+            return;
+        }
+        let failed = s
+            .update_status
+            .as_deref()
+            .is_some_and(|t| t.starts_with("A atualização falhou"));
+        let busy = s.update_status.is_some() && !failed;
+        let color = if failed { RED_LIGHT } else { GREEN };
+        egui::Frame::new()
+            .fill(color.gamma_multiply(0.12))
+            .stroke(Stroke::new(1.0, color))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if let Some(v) = &s.update_available {
+                        ui.label(
+                            RichText::new(format!("O Crab {v} está disponível"))
+                                .strong()
+                                .size(14.0),
+                        );
+                        ui.label(RichText::new(format!("(você tem a {})", s.version)).weak());
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if s.update_available.is_some() {
+                            let label = if failed {
+                                "Tentar de novo"
+                            } else {
+                                "Atualizar agora"
+                            };
+                            let button = egui::Button::new(
+                                RichText::new(label).color(Color32::WHITE).strong(),
+                            )
+                            .fill(RED);
+                            if ui.add_enabled(!busy, button).clicked() {
+                                self.send(Cmd::Update);
+                            }
+                            ui.hyperlink_to(
+                                "Novidades",
+                                format!(
+                                    "https://github.com/{}/releases/latest",
+                                    crate::update::REPO
+                                ),
+                            );
+                        }
+                    });
+                });
+                if let Some(status) = &s.update_status {
+                    ui.horizontal(|ui| {
+                        if busy {
+                            ui.spinner();
+                        }
+                        ui.label(status);
+                    });
+                    if busy && cfg!(windows) {
+                        ui.label(
+                            RichText::new("O Crab fecha por alguns segundos e volta sozinho.")
+                                .weak(),
+                        );
+                    }
+                }
+            });
+        ui.add_space(10.0);
     }
 
     fn not_running(&self, ui: &mut egui::Ui) {

@@ -35,6 +35,8 @@ const PAIRING_TIMEOUT: Duration = Duration::from_secs(130);
 const PING_EVERY: Duration = Duration::from_secs(2);
 const DEAD_AFTER: Duration = Duration::from_secs(7);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
+/// Acima disso o ping vira aviso (Wi-Fi bom fica bem abaixo).
+const SLOW_RTT: Duration = Duration::from_millis(50);
 /// Espera depois de o servidor recusar, para não encher a tela dele de pedidos.
 const AFTER_REJECT: Duration = Duration::from_secs(60);
 
@@ -159,6 +161,8 @@ impl crate::service::Backend for Control {
                 .collect(),
             paused: *self.paused.borrow(),
             autostart: crate::autostart::is_enabled(),
+            update_available: crate::update::state().available,
+            update_status: crate::update::state().status,
         }
     }
 
@@ -176,6 +180,7 @@ impl crate::service::Backend for Control {
                 }
             }
             Cmd::Quit => self.quit(),
+            Cmd::Update => crate::update::start_update(),
             Cmd::SetSide(_) | Cmd::SetSwitchKey(_) | Cmd::AnswerPairing(_) => {}
         }
     }
@@ -411,36 +416,63 @@ async fn connect_once(
     let mut last_seen = Instant::now();
     let mut ping_sent: Option<Instant> = None;
     let mut pings = 0u32;
+    let mut last_slow_warning: Option<Instant> = None;
     let result: Result<()> = async {
         loop {
             tokio::select! {
-                msg = incoming.recv() => {
+                first = incoming.recv() => {
                     last_seen = Instant::now();
-                    let msg = match msg {
-                        Some(Ok(Some(msg))) => msg,
-                        Some(Ok(None)) | None => return Ok(()),
-                        Some(Err(err)) => return Err(err),
-                    };
-                    match msg {
-                        Msg::Ping => proto::write_msg(&mut wr, &Msg::Pong).await?,
-                        Msg::Pong => {
-                            if let Some(sent) = ping_sent.take() {
-                                let rtt = sent.elapsed();
-                                // A cada ~30 s em debug; acima de 20 ms sempre avisa.
-                                if rtt > Duration::from_millis(20) {
-                                    warn!(?rtt, "rede lenta até o servidor");
-                                } else if pings % 15 == 1 {
-                                    debug!(?rtt, "tempo de ida e volta");
+                    // Pega também o que já chegou junto e junta os movimentos: só a posição
+                    // mais nova é injetada.
+                    let mut batch = Vec::new();
+                    let mut next = first;
+                    let mut ended = None;
+                    loop {
+                        match next {
+                            Some(Ok(Some(msg))) => batch.push(msg),
+                            Some(Ok(None)) | None => {
+                                ended = Some(Ok(()));
+                                break;
+                            }
+                            Some(Err(err)) => {
+                                ended = Some(Err(err));
+                                break;
+                            }
+                        }
+                        match incoming.try_recv() {
+                            Ok(m) => next = Some(m),
+                            Err(_) => break,
+                        }
+                    }
+                    for msg in proto::coalesce(batch) {
+                        match msg {
+                            Msg::Ping => proto::write_msg(&mut wr, &Msg::Pong).await?,
+                            Msg::Pong => {
+                                if let Some(sent) = ping_sent.take() {
+                                    let rtt = sent.elapsed();
+                                    // Lenta de verdade, no máximo um aviso por minuto.
+                                    if rtt > SLOW_RTT
+                                        && last_slow_warning
+                                            .is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(60))
+                                    {
+                                        warn!(?rtt, "rede lenta até o servidor; o mouse pode travar (Wi-Fi em economia de energia?)");
+                                        last_slow_warning = Some(Instant::now());
+                                    } else if pings % 15 == 1 {
+                                        debug!(?rtt, "tempo de ida e volta");
+                                    }
                                 }
                             }
-                        }
-                        Msg::Clipboard { text } => {
-                            if let Some(clipboard) = clipboard {
-                                debug!(bytes = text.len(), "clipboard do servidor");
-                                clipboard.write(text).await?;
+                            Msg::Clipboard { text } => {
+                                if let Some(clipboard) = clipboard {
+                                    debug!(bytes = text.len(), "clipboard do servidor");
+                                    clipboard.write(text).await?;
+                                }
                             }
+                            other => apply(injector, other)?,
                         }
-                        other => apply(injector, other)?,
+                    }
+                    if let Some(end) = ended {
+                        return end;
                     }
                 }
                 Some(()) = async {

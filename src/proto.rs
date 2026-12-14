@@ -160,6 +160,35 @@ pub async fn read_frame<R: AsyncRead + Unpin, T: for<'de> Deserialize<'de>>(
     Ok(Some(postcard::from_bytes(&body)?))
 }
 
+/// Junta movimentos seguidos: de cada sequência de `Motion` fica só o último, porque a posição
+/// é absoluta. Teclas, botões e o resto ficam todos, na mesma ordem.
+pub fn coalesce(msgs: Vec<Msg>) -> Vec<Msg> {
+    let mut out: Vec<Msg> = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        if matches!(m, Msg::Motion { .. })
+            && let Some(last @ Msg::Motion { .. }) = out.last_mut()
+        {
+            *last = m;
+            continue;
+        }
+        out.push(m);
+    }
+    out
+}
+
+/// Escreve várias mensagens numa escrita só (um registro TLS, um pacote quando cabe).
+pub async fn write_batch<W: AsyncWrite + Unpin>(w: &mut W, msgs: &[Msg]) -> Result<()> {
+    let mut buf = Vec::with_capacity(msgs.len() * 24);
+    for m in msgs {
+        let body = postcard::to_stdvec(m)?;
+        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&body);
+    }
+    w.write_all(&buf).await?;
+    w.flush().await?;
+    Ok(())
+}
+
 /// Corta o texto em `MAX_CLIPBOARD` bytes, sem partir um caractere.
 pub fn clip_text(text: &str) -> &str {
     if text.len() <= MAX_CLIPBOARD {
@@ -217,6 +246,34 @@ mod tests {
         let (mut a, mut b) = tokio::io::duplex(64);
         a.write_all(&(u32::MAX).to_le_bytes()).await.unwrap();
         assert!(read_msg(&mut b).await.is_err());
+    }
+
+    #[test]
+    fn junta_movimentos_mas_preserva_cliques_e_ordem() {
+        let m = |x: f64| Msg::Motion { x, y: 0.0 };
+        let click = Msg::Button {
+            code: 0x110,
+            pressed: true,
+        };
+        let out = coalesce(vec![m(1.0), m(2.0), m(3.0), click.clone(), m(4.0), m(5.0)]);
+        assert_eq!(out, vec![m(3.0), click, m(5.0)]);
+    }
+
+    #[tokio::test]
+    async fn lote_le_igual_a_mensagens_soltas() {
+        let msgs = vec![
+            Msg::Motion { x: 1.0, y: 2.0 },
+            Msg::Key {
+                code: 30,
+                pressed: true,
+            },
+            Msg::Ping,
+        ];
+        let (mut a, mut b) = tokio::io::duplex(1 << 16);
+        write_batch(&mut a, &msgs).await.unwrap();
+        for m in &msgs {
+            assert_eq!(read_msg(&mut b).await.unwrap().as_ref(), Some(m));
+        }
     }
 
     #[test]

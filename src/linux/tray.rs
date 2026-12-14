@@ -20,6 +20,7 @@ use crate::{
 
 enum Action {
     Open,
+    Update,
     TogglePause,
     Forget,
     ToggleAutostart,
@@ -34,6 +35,7 @@ struct Tray {
     paired: Option<String>,
     /// `None`: serviço não instalado.
     autostart: Option<bool>,
+    update: crate::update::UpdateState,
     actions: mpsc::UnboundedSender<Action>,
 }
 
@@ -112,6 +114,28 @@ impl ksni::Tray for Tray {
                 ..Default::default()
             }
             .into(),
+        ];
+        match (&self.update.available, &self.update.status) {
+            (_, Some(status)) if !status.starts_with("A atualização falhou") => items.push(
+                StandardItem {
+                    label: status.clone(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            (Some(v), _) => items.push(
+                StandardItem {
+                    label: format!("Atualizar para o Crab {v}"),
+                    icon_name: "system-software-update".into(),
+                    activate: send(|| Action::Update),
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            _ => {}
+        }
+        items.extend([
             MenuItem::Separator,
             CheckmarkItem {
                 label: "Pausar".into(),
@@ -120,7 +144,7 @@ impl ksni::Tray for Tray {
                 ..Default::default()
             }
             .into(),
-        ];
+        ]);
         items.push(
             StandardItem {
                 label: match &self.paired {
@@ -189,6 +213,7 @@ pub async fn spawn(control: Arc<Control>) {
         paused: *control.paused.borrow(),
         paired: paired_name(),
         autostart: autostart::is_enabled(),
+        update: crate::update::state(),
         actions: tx,
     };
     let handle = match tray.spawn().await {
@@ -200,9 +225,14 @@ pub async fn spawn(control: Arc<Control>) {
     };
 
     let mut status = control.status.subscribe();
+    let mut refresh = tokio::time::interval(std::time::Duration::from_secs(5));
     tokio::spawn(async move {
         loop {
             tokio::select! {
+                _ = refresh.tick() => {
+                    let up = crate::update::state();
+                    handle.update(|t| if t.update != up { t.update = up; }).await;
+                }
                 changed = status.changed() => {
                     if changed.is_err() {
                         break;
@@ -216,6 +246,7 @@ pub async fn spawn(control: Arc<Control>) {
                 }
                 Some(action) = actions.recv() => match action {
                     Action::Open => crate::gui::spawn_window(),
+                    Action::Update => crate::update::start_update(),
                     Action::TogglePause => {
                         let now = !*control.paused.borrow();
                         control.paused.send_replace(now);
