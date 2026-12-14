@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/crab.svg" width="112" alt="Crab"></p>
+
 # Crab
 
 Um teclado e um mouse para dois computadores, pela rede. O cursor passa pela borda da tela e o
@@ -57,6 +59,28 @@ crab install
 
 `crab uninstall` desfaz.
 
+## Interface
+
+O Crab fica na bandeja dos dois sistemas. O caranguejo mostra o estado:
+
+| Ícone | Estado |
+| --- | --- |
+| Vermelho | Conectado |
+| Cinza | Procurando o servidor (Fedora) ou esperando o Fedora (Windows) |
+| Com ponto âmbar | Pareando: confira o código |
+
+**Windows** (clique no caranguejo; no Windows 11 ele começa no menu `^` da bandeja):
+
+- Lado do Fedora (esquerda, direita, em cima, embaixo) e tecla de troca: valem na hora e ficam
+  gravados no `config.toml`.
+- Computadores pareados: esquecer um. Se estiver conectado, cai na hora.
+- Iniciar com o Windows, abrir o log, abrir a pasta de configuração, sair.
+
+**Fedora** (KDE; no GNOME precisa da extensão AppIndicator):
+
+- Pausar: solta o teclado e o mouse do Windows até você retomar.
+- Esquecer o servidor, iniciar com a sessão, abrir o log, sair.
+
 ## Uso
 
 | Ação | Como |
@@ -101,7 +125,8 @@ server = "auto"          # ou "192.168.0.10" / "192.168.0.10:24801"
 | Tecla presa ou duplicada | Rode os dois com `RUST_LOG=crab=trace` e compare os eventos `tecla` dos dois lados |
 | O cursor não passa para o Fedora | Veja `client_side`. Com mais de uma tela no Windows, a borda é a da área de todas as telas |
 | Log do servidor em segundo plano | `%LOCALAPPDATA%\crab\crab.log` |
-| Log do cliente como serviço | `journalctl --user -u crab -f` |
+| Log do cliente como serviço | `journalctl --user -u crab -f` (ou "Abrir o log" na bandeja) |
+| O KDE pede de novo a permissão de controle remoto | A permissão é por aplicativo: o terminal e o serviço do systemd contam como aplicativos diferentes. Aceite uma vez em cada um |
 
 ### Limites conhecidos
 
@@ -158,6 +183,11 @@ Mensagens com tamanho (`u32`) e `postcard`, dentro do TLS (`src/proto.rs`):
   oferecidos.
 - O EIS do KDE oferece um dispositivo de ponteiro absoluto com as regiões das telas, o que
   permite o servidor guardar a posição do cursor.
+
+## Identidade visual
+
+O caranguejo é `assets/crab.svg`. `scripts/icons.sh` gera dele o ícone do `crab.exe`
+(`assets/crab.ico`) e os da bandeja (`assets/icons/`, um por estado e tamanho).
 
 ## Desenvolvimento
 
