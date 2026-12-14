@@ -189,6 +189,28 @@ pub async fn write_batch<W: AsyncWrite + Unpin>(w: &mut W, msgs: &[Msg]) -> Resu
     Ok(())
 }
 
+/// Média recente do tempo de ida e volta (cada medida nova pesa 30%).
+#[derive(Debug, Default)]
+pub struct Latency(std::sync::Mutex<Option<f64>>);
+
+impl Latency {
+    pub fn record(&self, rtt: std::time::Duration) -> f64 {
+        let ms = rtt.as_secs_f64() * 1000.0;
+        let mut v = self.0.lock().unwrap();
+        let avg = v.map_or(ms, |old| old * 0.7 + ms * 0.3);
+        *v = Some(avg);
+        avg
+    }
+
+    pub fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    pub fn ms(&self) -> Option<u32> {
+        self.0.lock().unwrap().map(|v| v.round() as u32)
+    }
+}
+
 /// Corta o texto em `MAX_CLIPBOARD` bytes, sem partir um caractere.
 pub fn clip_text(text: &str) -> &str {
     if text.len() <= MAX_CLIPBOARD {

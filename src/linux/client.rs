@@ -35,8 +35,10 @@ const PAIRING_TIMEOUT: Duration = Duration::from_secs(130);
 const PING_EVERY: Duration = Duration::from_secs(2);
 const DEAD_AFTER: Duration = Duration::from_secs(7);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
-/// Acima disso o ping vira aviso (Wi-Fi bom fica bem abaixo).
-const SLOW_RTT: Duration = Duration::from_millis(50);
+/// Média acima disso vira aviso no log (no máximo um a cada 5 minutos). A janela mostra o
+/// valor sempre.
+const SLOW_RTT_MS: f64 = 100.0;
+const SLOW_WARN_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Espera depois de o servidor recusar, para não encher a tela dele de pedidos.
 const AFTER_REJECT: Duration = Duration::from_secs(60);
 
@@ -75,6 +77,8 @@ pub struct Control {
     /// Servidor a usar: `auto` (mDNS) ou `IP[:porta]`. A janela muda na hora.
     pub server: watch::Sender<String>,
     name: String,
+    /// Tempo de ida e volta até o servidor.
+    latency: crate::proto::Latency,
     /// Telas deste computador, pelo EIS.
     screens: std::sync::Mutex<Vec<crate::proto::Rect>>,
 }
@@ -87,6 +91,7 @@ impl Control {
             reconnect: Notify::new(),
             server: watch::Sender::new(cfg.server.clone()),
             name: cfg.name.clone().unwrap_or_else(config::hostname),
+            latency: Default::default(),
             screens: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -161,6 +166,7 @@ impl crate::service::Backend for Control {
                 .collect(),
             paused: *self.paused.borrow(),
             autostart: crate::autostart::is_enabled(),
+            latency_ms: if connected { self.latency.ms() } else { None },
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
         }
@@ -449,16 +455,18 @@ async fn connect_once(
                             Msg::Ping => proto::write_msg(&mut wr, &Msg::Pong).await?,
                             Msg::Pong => {
                                 if let Some(sent) = ping_sent.take() {
-                                    let rtt = sent.elapsed();
-                                    // Lenta de verdade, no máximo um aviso por minuto.
-                                    if rtt > SLOW_RTT
+                                    let avg = control.latency.record(sent.elapsed());
+                                    // A média, não um ping solto; e no máximo um aviso a cada 5 min.
+                                    if avg > SLOW_RTT_MS
                                         && last_slow_warning
-                                            .is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(60))
+                                            .is_none_or(|t: Instant| t.elapsed() > SLOW_WARN_EVERY)
                                     {
-                                        warn!(?rtt, "rede lenta até o servidor; o mouse pode travar (Wi-Fi em economia de energia?)");
+                                        warn!(
+                                            "rede lenta até o servidor ({avg:.0} ms em média); o mouse pode travar. No Wi-Fi, veja a economia de energia da placa"
+                                        );
                                         last_slow_warning = Some(Instant::now());
                                     } else if pings % 15 == 1 {
-                                        debug!(?rtt, "tempo de ida e volta");
+                                        debug!("tempo de ida e volta: {avg:.1} ms em média");
                                     }
                                 }
                             }
@@ -506,6 +514,7 @@ async fn connect_once(
     }
     .await;
     reader.abort();
+    control.latency.clear();
     result
 }
 

@@ -149,6 +149,7 @@ mod tests {
                 peers: Vec::new(),
                 paused: false,
                 autostart: None,
+                latency_ms: None,
                 update_available: None,
                 update_status: None,
             }

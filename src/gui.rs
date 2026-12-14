@@ -453,7 +453,12 @@ impl App {
                     ui.label(&s.interface);
                     ui.end_row();
                     ui.label("Estado");
-                    ui.label(s.status.text());
+                    ui.horizontal(|ui| {
+                        ui.label(s.status.text());
+                        if let Some(ms) = s.latency_ms {
+                            latency_label(ui, ms);
+                        }
+                    });
                     ui.end_row();
                 });
             ui.add_space(4.0);
@@ -507,6 +512,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("Estado:");
                 ui.label(RichText::new(s.status.text()).strong());
+                if let Some(ms) = s.latency_ms {
+                    latency_label(ui, ms);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (label, next) = if s.paused {
                         ("▶  Retomar", false)
@@ -884,12 +892,29 @@ fn short_status(status: &Status) -> &'static str {
     }
 }
 
+/// "8 ms", em âmbar quando alto (o mouse pode travar).
+fn latency_label(ui: &mut egui::Ui, ms: u32) {
+    let text = RichText::new(format!("· {ms} ms"));
+    let text = if ms > 50 {
+        text.color(AMBER)
+    } else {
+        text.weak()
+    };
+    ui.label(text).on_hover_text(
+        "Tempo de ida e volta até o outro computador (média recente). Com cabo fica perto de 1 ms; \
+         acima de 50 ms o mouse pode travar.",
+    );
+}
+
 fn status_bar(ui: &mut egui::Ui, state: Option<&State>, connected: bool) {
     ui.horizontal(|ui| {
         match state {
             Some(s) => {
                 ui.label(RichText::new("●").color(status_color(&s.status)));
                 ui.label(s.status.text());
+                if let Some(ms) = s.latency_ms {
+                    latency_label(ui, ms);
+                }
             }
             None if connected => {
                 ui.label("Conectando…");

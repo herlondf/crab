@@ -49,6 +49,8 @@ pub struct State {
     pub paused: bool,
     /// `None` se o início automático não estiver instalado.
     pub autostart: Option<bool>,
+    /// Tempo de ida e volta até o outro lado (média recente), quando conectado.
+    pub latency_ms: Option<u32>,
     /// Versão nova publicada, se houver.
     pub update_available: Option<String>,
     /// Andamento ou erro da atualização.
@@ -214,6 +216,7 @@ mod tests {
             }],
             paused: false,
             autostart: Some(true),
+            latency_ms: Some(4),
             update_available: Some("0.5.0".into()),
             update_status: None,
         };
