@@ -55,7 +55,9 @@ crab install
 
 - Windows: copia para `%LOCALAPPDATA%\Programs\crab\`, sobe com o login (sem janela) e já
   inicia. Rodando como administrador, cria a regra do firewall.
-- Fedora: copia para `~/.local/bin/crab` e cria o serviço de usuário `crab.service`.
+- Fedora: copia para `~/.local/bin/crab`, cria o serviço de usuário `crab.service` e põe o
+  Crab no menu de aplicativos (busque por "crab", "teclado" ou "mouse"). Abrir pelo menu liga
+  o serviço; se ele já estiver rodando, avisa que o caranguejo está na bandeja.
 
 `crab uninstall` desfaz.
 
