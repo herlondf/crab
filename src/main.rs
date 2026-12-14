@@ -11,7 +11,9 @@ mod ipc;
 #[cfg_attr(not(windows), allow(dead_code))] // usado pelo hook do Windows
 mod keymap;
 mod logbuf;
+mod net;
 mod netif;
+mod netopt;
 mod proto;
 mod server;
 mod service;
@@ -52,6 +54,15 @@ enum Command {
     Gui,
     /// Mostra a placa de rede escolhida, o certificado e os pares.
     Info,
+    /// A rede deste computador e a qualidade da conexão (pelo Crab que está rodando).
+    Rede {
+        /// Roda o teste de 30 s.
+        #[arg(long)]
+        testar: bool,
+        /// Aplica a otimização da placa de rede deste computador.
+        #[arg(long)]
+        otimizar: bool,
+    },
     /// Esquece os pareamentos desta máquina.
     Unpair,
     /// Liga o início automático (Windows: com o login; Linux: serviço do systemd).
@@ -211,6 +222,7 @@ async fn run(command: Command) -> Result<()> {
             run_client(&cfg).await
         }
         Command::Info => info(&cfg),
+        Command::Rede { testar, otimizar } => rede(testar, otimizar).await,
         Command::Unpair => {
             let mut peers = config::Peers::load()?;
             let n = peers.clients.len() + peers.server.is_some() as usize;
@@ -351,6 +363,88 @@ fn info(cfg: &Config) -> Result<()> {
     }
     if peers.server.is_none() && peers.clients.is_empty() {
         println!("  nenhum");
+    }
+    Ok(())
+}
+
+/// `crab rede`: mostra a placa e a qualidade da conexão; testa e otimiza pelo Crab rodando.
+async fn rede(testar: bool, otimizar: bool) -> Result<()> {
+    use crate::{ipc::Event, net::TestView};
+    let stream = ipc::connect().await?;
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let state = loop {
+        match proto::read_frame::<_, Event>(&mut rd).await? {
+            Some(Event::State(s)) => break *s,
+            Some(_) => continue,
+            None => anyhow::bail!("o Crab fechou o canal"),
+        }
+    };
+    let Some(net) = &state.net else {
+        anyhow::bail!("este Crab não informa a rede (versão antiga)");
+    };
+    println!("Estado: {}", state.status.text());
+    match &net.link {
+        Some(l) => {
+            println!("Placa:  {} ({})", l.detail, l.name);
+            if let Some(ps) = l.power_save {
+                println!(
+                    "Economia de energia do Wi-Fi: {}",
+                    if ps { "ligada" } else { "desligada" }
+                );
+            }
+            for i in &l.issues {
+                println!("  dá para melhorar: {i}");
+            }
+            if l.needs_reconnect {
+                println!("  a mudança vale ao reconectar o Wi-Fi");
+            }
+        }
+        None => println!("Placa:  verificando (rode de novo em alguns segundos)"),
+    }
+    let h = &net.hour;
+    println!(
+        "Última hora: {} medidas, média {:.1} ms, máximo {:.0} ms, {} picos acima de 50 ms",
+        h.samples, h.avg_ms, h.max_ms, h.spikes
+    );
+    if otimizar {
+        proto::write_frame(&mut wr, &ipc::Cmd::NetOptimize).await?;
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        let msg = loop {
+            match proto::read_frame::<_, Event>(&mut rd).await? {
+                Some(Event::State(s)) => {
+                    if let Some(a) = s.net.and_then(|n| n.action)
+                        && !a.ends_with('…')
+                    {
+                        break a;
+                    }
+                }
+                Some(_) => {}
+                None => anyhow::bail!("o Crab fechou o canal"),
+            }
+        };
+        println!("Otimizar: {msg}");
+    }
+    if testar {
+        proto::write_frame(&mut wr, &ipc::Cmd::NetTest).await?;
+        println!("Testando por 30 s…");
+        let mut started = false;
+        loop {
+            match proto::read_frame::<_, Event>(&mut rd).await? {
+                Some(Event::State(s)) => match s.net.and_then(|n| n.test) {
+                    Some(TestView::Running(_)) => started = true,
+                    Some(TestView::Done(r)) if started => {
+                        println!(
+                            "Teste: {} medidas, média {:.1} ms, 95% abaixo de {:.0} ms, máximo {:.0} ms, {} acima de 50 ms",
+                            r.samples, r.avg_ms, r.p95_ms, r.max_ms, r.spikes
+                        );
+                        break;
+                    }
+                    _ => {}
+                },
+                Some(_) => {}
+                None => anyhow::bail!("o Crab fechou o canal"),
+            }
+        }
     }
     Ok(())
 }
