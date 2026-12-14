@@ -31,8 +31,10 @@ use tracing::{debug, info, warn};
 
 use crate::{
     brand::Status,
-    config::{self, Peer, Peers, ServerConfig},
-    discovery, netif,
+    config::{self, Peer, Peers, ServerConfig, Side},
+    discovery,
+    ipc::{self, Cmd},
+    netif,
     proto::{self, Msg, Rect},
     tls::{self, Identity},
 };
@@ -56,40 +58,86 @@ pub trait Platform: Send + Sync + 'static {
     fn set_clipboard(&self, text: String);
     /// Pergunta ao usuário se aceita o pareamento. Pode bloquear.
     fn confirm_pairing(&self, name: &str, code: &str) -> bool;
+    /// A janela respondeu ao pareamento: fecha a pergunta de [`Self::confirm_pairing`].
+    fn dismiss_pairing(&self, _accept: bool) {}
 }
 
-/// O que a interface vê e faz com o servidor em execução.
+/// O que a interface (bandeja e janela) vê e faz com o servidor em execução.
 pub struct Control {
     status: watch::Sender<Status>,
     /// Onde o servidor escuta, para o texto "esperando".
     addr: Mutex<String>,
+    /// Placa de rede usada.
+    interface: Mutex<String>,
+    name: Mutex<String>,
+    /// Lado do cliente e tecla de troca em uso (a interface muda na hora).
+    side: Mutex<Side>,
+    switch_key: Mutex<String>,
     /// Sessão atual: id, nome e impressão digital do cliente, e como encerrá-la.
     current: Mutex<Option<Current>>,
+    /// Resposta da janela ao pareamento em andamento.
+    pair_answer: Mutex<Option<oneshot::Sender<bool>>>,
 }
 
 struct Current {
     id: u64,
     name: String,
     fingerprint: String,
+    screen: Rect,
     cancel: oneshot::Sender<()>,
 }
 
 impl Control {
-    pub fn new() -> Arc<Self> {
+    pub fn new(cfg: &ServerConfig) -> Arc<Self> {
         Arc::new(Self {
             status: watch::Sender::new(Status::Starting),
             addr: Mutex::new(String::new()),
+            interface: Mutex::new(String::new()),
+            name: Mutex::new(cfg.name.clone().unwrap_or_else(config::hostname)),
+            side: Mutex::new(cfg.client_side),
+            switch_key: Mutex::new(cfg.switch_key.clone()),
             current: Mutex::new(None),
+            pair_answer: Mutex::new(None),
         })
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))] // a bandeja do servidor é só do Windows
     pub fn status(&self) -> watch::Receiver<Status> {
         self.status.subscribe()
     }
 
-    /// Esquece um cliente pareado. Se ele estiver conectado, a sessão cai na hora.
+    #[cfg_attr(not(windows), allow(dead_code))] // a bandeja do servidor é só do Windows
+    pub fn side(&self) -> Side {
+        *self.side.lock().unwrap()
+    }
+
     #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn switch_key(&self) -> String {
+        self.switch_key.lock().unwrap().clone()
+    }
+
+    /// Muda o lado do cliente na hora e grava no config.toml.
+    pub fn set_side(&self, side: Side) {
+        *self.side.lock().unwrap() = side;
+        #[cfg(windows)]
+        windows::set_side(side);
+        config::update(|c| c.server.client_side = side);
+        info!(?side, "lado do cliente mudado");
+    }
+
+    /// Muda a tecla de troca na hora e grava no config.toml. `false` se o nome não existir.
+    pub fn set_switch_key(&self, name: &str) -> bool {
+        if crate::keymap::switch_key(name).is_none() {
+            return false;
+        }
+        #[cfg(windows)]
+        windows::set_switch_key(name);
+        *self.switch_key.lock().unwrap() = name.to_owned();
+        config::update(|c| c.server.switch_key = name.to_owned());
+        info!(key = %name, "tecla de troca mudada");
+        true
+    }
+
+    /// Esquece um cliente pareado. Se ele estiver conectado, a sessão cai na hora.
     pub fn forget(&self, fingerprint: &str) -> Result<()> {
         let mut peers = Peers::load()?;
         peers.clients.retain(|p| p.fingerprint != fingerprint);
@@ -159,6 +207,8 @@ pub async fn serve(
         .ok();
 
     *control.addr.lock().unwrap() = format!("{}:{}", iface.ip, cfg.port);
+    *control.interface.lock().unwrap() = iface.name.clone();
+    *control.name.lock().unwrap() = name.clone();
     control.idle();
 
     let acceptor = tokio_rustls::TlsAcceptor::from(identity.server_config()?);
@@ -244,6 +294,7 @@ impl Server {
             id,
             name: name.clone(),
             fingerprint,
+            screen,
             cancel: cancel_tx,
         });
         if let Some(old) = old {
@@ -290,15 +341,25 @@ impl Server {
             code: code.clone(),
         });
 
+        // Responde quem vier primeiro: a pergunta do sistema ou a janela do Crab.
+        let (answer_tx, answer_rx) = oneshot::channel();
+        *self.control.pair_answer.lock().unwrap() = Some(answer_tx);
         let platform = self.platform.clone();
         let (n, c) = (name.to_owned(), code.clone());
-        let accepted = timeout(
-            PAIRING_TIMEOUT,
-            tokio::task::spawn_blocking(move || platform.confirm_pairing(&n, &c)),
-        )
+        let dialog = tokio::task::spawn_blocking(move || platform.confirm_pairing(&n, &c));
+        let accepted = timeout(PAIRING_TIMEOUT, async {
+            tokio::select! {
+                r = dialog => r.unwrap_or(false),
+                a = answer_rx => {
+                    let a = a.unwrap_or(false);
+                    self.platform.dismiss_pairing(a);
+                    a
+                }
+            }
+        })
         .await
-        .unwrap_or(Ok(false))
         .unwrap_or(false);
+        self.control.pair_answer.lock().unwrap().take();
         self.control.idle();
 
         if !accepted {
@@ -406,4 +467,90 @@ impl Server {
         }
         result
     }
+}
+
+/// O servidor visto pela janela.
+impl crate::service::Backend for Control {
+    fn state(&self) -> ipc::State {
+        let current = self.current.lock().unwrap();
+        let peers = Peers::load()
+            .map(|p| p.clients)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| ipc::PeerInfo {
+                connected: current
+                    .as_ref()
+                    .is_some_and(|c| c.fingerprint == p.fingerprint),
+                name: p.name,
+                fingerprint: p.fingerprint,
+            })
+            .collect();
+        ipc::State {
+            role: ipc::Role::Server,
+            version: env!("CARGO_PKG_VERSION").into(),
+            name: self.name.lock().unwrap().clone(),
+            status: self.status.borrow().clone(),
+            address: self.addr.lock().unwrap().clone(),
+            interface: self.interface.lock().unwrap().clone(),
+            local_screen: local_screen(),
+            peer_screen: current.as_ref().map(|c| c.screen),
+            side: self.side(),
+            switch_key: self.switch_key(),
+            peers,
+            paused: false,
+            autostart: autostart_state(),
+        }
+    }
+
+    fn handle(&self, cmd: Cmd) {
+        match cmd {
+            Cmd::SetSide(side) => self.set_side(side),
+            Cmd::SetSwitchKey(key) => {
+                self.set_switch_key(&key);
+            }
+            Cmd::Forget(fp) => {
+                if let Err(err) = self.forget(&fp) {
+                    warn!("não deu para esquecer: {err:#}");
+                }
+            }
+            Cmd::SetAutostart(on) => {
+                #[cfg(windows)]
+                if let Err(err) = crate::autostart::set_enabled(on) {
+                    warn!("início automático: {err:#}");
+                }
+                #[cfg(not(windows))]
+                let _ = on;
+            }
+            Cmd::Quit => {
+                info!("saindo pela janela");
+                std::process::exit(0);
+            }
+            Cmd::AnswerPairing(accept) => {
+                if let Some(tx) = self.pair_answer.lock().unwrap().take() {
+                    let _ = tx.send(accept);
+                }
+            }
+            Cmd::SetPaused(_) | Cmd::SetServer(_) => {}
+        }
+    }
+}
+
+#[cfg(windows)]
+fn local_screen() -> Option<Rect> {
+    Some(windows::screen())
+}
+
+#[cfg(not(windows))]
+fn local_screen() -> Option<Rect> {
+    None
+}
+
+#[cfg(windows)]
+fn autostart_state() -> Option<bool> {
+    Some(crate::autostart::is_enabled())
+}
+
+#[cfg(not(windows))]
+fn autostart_state() -> Option<bool> {
+    None
 }

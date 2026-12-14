@@ -53,6 +53,7 @@ mod imp {
         let exe = super::copy_self(&dest)?;
 
         firewall_rule(&exe);
+        start_menu_shortcut(&exe);
 
         let cmd = run_command(&exe);
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
@@ -143,7 +144,62 @@ mod imp {
         Ok(())
     }
 
+    /// Garante o servidor rodando (para `crab open`): se o canal da janela não responde,
+    /// inicia o servidor em segundo plano.
+    pub fn ensure_running() {
+        let running = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .is_some_and(|rt| rt.block_on(crate::ipc::connect()).is_ok());
+        if !running && let Ok(exe) = std::env::current_exe() {
+            let _ = Command::new(exe)
+                .args(["server", "--background"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+    }
+
+    fn shortcut_path() -> Option<std::path::PathBuf> {
+        Some(dirs::data_dir()?.join(r"Microsoft\Windows\Start Menu\Programs\Crab.lnk"))
+    }
+
+    /// Atalho no menu Iniciar que abre a janela (sem console, pelo conhost --headless).
+    fn start_menu_shortcut(exe: &std::path::Path) {
+        let Some(lnk) = shortcut_path() else { return };
+        // O ícone ao lado do programa: vale mesmo se o crab.exe saiu sem recursos.
+        let ico = exe.with_file_name("crab.ico");
+        let _ = std::fs::write(&ico, include_bytes!("../assets/crab.ico"));
+        let ico = ico.display().to_string().replace('\'', "''");
+        let exe = exe.display().to_string().replace('\'', "''");
+        let lnk = lnk.display().to_string().replace('\'', "''");
+        let script = format!(
+            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}'); \
+             $s.TargetPath = \"$env:WINDIR\\System32\\conhost.exe\"; \
+             $s.Arguments = '--headless \"{exe}\" open'; \
+             $s.IconLocation = '{ico},0'; \
+             $s.Description = 'Use o teclado e o mouse deste Windows no Fedora'; \
+             $s.Save()"
+        );
+        let ok = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            println!("Atalho no menu Iniciar: Crab");
+        } else {
+            println!("Sem atalho no menu Iniciar (o PowerShell falhou).");
+        }
+    }
+
     pub fn uninstall() -> Result<()> {
+        if let Some(lnk) = shortcut_path() {
+            let _ = std::fs::remove_file(lnk);
+        }
         let key = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(RUN_KEY, winreg::enums::KEY_SET_VALUE)?;
         match key.delete_value("Crab") {
@@ -259,25 +315,21 @@ StartupNotify=false
         }
     }
 
-    /// `crab open`: o que o atalho do menu faz. Com o serviço instalado, liga-o (se já estiver
-    /// ligado, só avisa onde o Crab está). Sem serviço, roda o cliente aqui mesmo.
-    pub fn open() -> Result<bool> {
-        if !unit_path()?.exists() {
-            return Ok(false);
+    /// Garante o serviço rodando (para `crab open`). Sem serviço instalado, roda o cliente
+    /// em segundo plano.
+    pub fn ensure_running() {
+        if unit_path().is_ok_and(|p| p.exists()) {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "start", "crab.service"])
+                .status();
+        } else if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .arg("client")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
         }
-        let active = std::process::Command::new("systemctl")
-            .args(["--user", "is-active", "--quiet", "crab.service"])
-            .status()
-            .is_ok_and(|s| s.success());
-        if active {
-            crate::linux::client::notify(
-                "Crab",
-                "O Crab já está rodando: o caranguejo fica na bandeja, ao lado do relógio.",
-            );
-        } else {
-            systemctl(&["start", "crab.service"])?;
-        }
-        Ok(true)
     }
 
     pub fn install() -> Result<()> {
@@ -367,6 +419,8 @@ StartupNotify=false
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
+    pub fn ensure_running() {}
+
     pub fn install() -> anyhow::Result<()> {
         anyhow::bail!("início automático só existe no Windows e no Linux")
     }
@@ -376,8 +430,7 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub use imp::open;
+pub use imp::ensure_running;
 pub use imp::{install, uninstall};
 #[cfg(any(windows, target_os = "linux"))]
 pub use imp::{is_enabled, set_enabled};

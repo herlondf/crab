@@ -70,21 +70,120 @@ pub struct Control {
     pub paused: watch::Sender<bool>,
     /// Derruba a conexão atual e procura de novo (depois de esquecer o servidor).
     pub reconnect: Notify,
+    /// Servidor a usar: `auto` (mDNS) ou `IP[:porta]`. A janela muda na hora.
+    pub server: watch::Sender<String>,
+    name: String,
+    /// Telas deste computador, pelo EIS.
+    screens: std::sync::Mutex<Vec<crate::proto::Rect>>,
 }
 
 impl Control {
-    pub fn new() -> Arc<Self> {
+    pub fn new(cfg: &ClientConfig) -> Arc<Self> {
         Arc::new(Self {
             status: watch::Sender::new(Status::Starting),
             paused: watch::Sender::new(false),
             reconnect: Notify::new(),
+            server: watch::Sender::new(cfg.server.clone()),
+            name: cfg.name.clone().unwrap_or_else(config::hostname),
+            screens: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Esquece o servidor pareado e procura de novo.
+    pub fn forget_server(&self) {
+        match Peers::load().and_then(|mut p| {
+            p.server = None;
+            p.save()
+        }) {
+            Ok(()) => {
+                info!("servidor esquecido");
+                self.reconnect.notify_one();
+            }
+            Err(err) => warn!("não deu para esquecer: {err:#}"),
+        }
+    }
+
+    /// Troca o servidor (`auto` ou IP), grava no config.toml e reconecta.
+    pub fn set_server(&self, server: String) {
+        let server = server.trim().to_owned();
+        let server = if server.is_empty() {
+            "auto".into()
+        } else {
+            server
+        };
+        if server != "auto" && config::parse_addr(&server).is_err() {
+            warn!(%server, "endereço inválido; nada mudou");
+            return;
+        }
+        config::update(|c| c.client.server = server.clone());
+        info!(%server, "servidor mudado");
+        self.server.send_replace(server);
+        self.reconnect.notify_one();
+    }
+
+    /// Sai do Crab. Como serviço, para o serviço (senão o systemd o reiniciaria).
+    pub fn quit(&self) -> ! {
+        info!("saindo");
+        if std::env::var_os("INVOCATION_ID").is_some() {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "crab.service"])
+                .spawn();
+        }
+        std::process::exit(0)
     }
 }
 
-pub async fn run(cfg: &ClientConfig, control: Arc<Control>) -> Result<()> {
+/// O cliente visto pela janela.
+impl crate::service::Backend for Control {
+    fn state(&self) -> crate::ipc::State {
+        let server = Peers::load().ok().and_then(|p| p.server);
+        let connected = matches!(*self.status.borrow(), Status::Connected { .. });
+        crate::ipc::State {
+            role: crate::ipc::Role::Client,
+            version: env!("CARGO_PKG_VERSION").into(),
+            name: self.name.clone(),
+            status: self.status.borrow().clone(),
+            address: self.server.borrow().clone(),
+            interface: String::new(),
+            local_screen: crate::proto::Rect::bounds(&self.screens.lock().unwrap()),
+            peer_screen: None,
+            side: crate::config::Side::Right,
+            switch_key: String::new(),
+            peers: server
+                .into_iter()
+                .map(|p| crate::ipc::PeerInfo {
+                    name: p.name,
+                    fingerprint: p.fingerprint,
+                    connected,
+                })
+                .collect(),
+            paused: *self.paused.borrow(),
+            autostart: crate::autostart::is_enabled(),
+        }
+    }
+
+    fn handle(&self, cmd: crate::ipc::Cmd) {
+        use crate::ipc::Cmd;
+        match cmd {
+            Cmd::SetPaused(p) => {
+                self.paused.send_replace(p);
+            }
+            Cmd::Forget(_) => self.forget_server(),
+            Cmd::SetServer(s) => self.set_server(s),
+            Cmd::SetAutostart(on) => {
+                if let Err(err) = crate::autostart::set_enabled(on) {
+                    warn!("início automático: {err:#}");
+                }
+            }
+            Cmd::Quit => self.quit(),
+            Cmd::SetSide(_) | Cmd::SetSwitchKey(_) | Cmd::AnswerPairing(_) => {}
+        }
+    }
+}
+
+pub async fn run(control: Arc<Control>) -> Result<()> {
     let identity = Identity::load_or_create(&config::data_dir()?)?;
-    let name = cfg.name.clone().unwrap_or_else(config::hostname);
+    let name = control.name.clone();
 
     let portal = PortalSession::open().await?;
     let mut injector = Injector::start(portal.connect_eis().await?).await?;
@@ -92,6 +191,7 @@ pub async fn run(cfg: &ClientConfig, control: Arc<Control>) -> Result<()> {
         .await
         .context("nenhum teclado do EIS ficou pronto")??;
     info!(screens = ?injector.screens(), "injeção pronta");
+    *control.screens.lock().unwrap() = injector.screens();
 
     let clipboard = if portal.clipboard_enabled {
         Some(Arc::new(
@@ -122,7 +222,6 @@ pub async fn run(cfg: &ClientConfig, control: Arc<Control>) -> Result<()> {
         let started = Instant::now();
         let result = tokio::select! {
             r = connect_once(
-                cfg,
                 &identity,
                 &name,
                 &injector,
@@ -184,9 +283,9 @@ pub async fn run(cfg: &ClientConfig, control: Arc<Control>) -> Result<()> {
 }
 
 /// O endereço do servidor e um nome para mostrar.
-async fn find_server(cfg: &ClientConfig, pinned: Option<&Peer>) -> Result<(SocketAddr, String)> {
-    if cfg.server != "auto" {
-        let addr = config::parse_addr(&cfg.server)?;
+async fn find_server(server: &str, pinned: Option<&Peer>) -> Result<(SocketAddr, String)> {
+    if server != "auto" {
+        let addr = config::parse_addr(server)?;
         let name = pinned.map_or_else(|| addr.ip().to_string(), |p| p.name.clone());
         return Ok((addr, name));
     }
@@ -207,7 +306,6 @@ async fn find_server(cfg: &ClientConfig, pinned: Option<&Peer>) -> Result<(Socke
 }
 
 async fn connect_once(
-    cfg: &ClientConfig,
     identity: &Identity,
     name: &str,
     injector: &Injector,
@@ -216,7 +314,8 @@ async fn connect_once(
     control: &Control,
 ) -> Result<()> {
     let peers = Peers::load()?;
-    let (addr, found_name) = find_server(cfg, peers.server.as_ref()).await?;
+    let server = control.server.borrow().clone();
+    let (addr, found_name) = find_server(&server, peers.server.as_ref()).await?;
 
     let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await

@@ -24,14 +24,14 @@ use windows::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Input::KeyboardAndMouse::GetAsyncKeyState,
             WindowsAndMessaging::{
-                CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, IDYES,
-                KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED,
+                CallNextHookEx, DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, IDNO,
+                IDYES, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED,
                 MB_ICONQUESTION, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MSG,
-                MSLLHOOKSTRUCT, MessageBoxW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+                MSLLHOOKSTRUCT, MessageBoxW, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
                 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, SetWindowsHookExW,
-                TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-                WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+                TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_COMMAND, WM_LBUTTONDOWN,
+                WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+                WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
             },
         },
     },
@@ -146,6 +146,11 @@ pub fn detach_console() {
     unsafe {
         let _ = FreeConsole();
     }
+}
+
+/// A área de todas as telas (para a janela desenhar a disposição).
+pub fn screen() -> Rect {
+    virtual_screen()
 }
 
 fn virtual_screen() -> Rect {
@@ -350,6 +355,18 @@ impl Platform for WinPlatform {
         };
         DIALOG_OPEN.store(false, Ordering::SeqCst);
         answer == IDYES
+    }
+
+    fn dismiss_pairing(&self, accept: bool) {
+        // Aperta o botão da caixa aberta, como se o usuário tivesse clicado.
+        let title = HSTRING::from("Crab: pareamento");
+        // SAFETY: só procura a janela pelo título e manda um WM_COMMAND para ela.
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(None, &title) {
+                let id = if accept { IDYES } else { IDNO };
+                let _ = PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(id.0 as usize), LPARAM(0));
+            }
+        }
     }
 }
 
