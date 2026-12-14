@@ -37,6 +37,11 @@ ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}
 OutputBaseFilename=crab-windows-x86_64-setup
 SetupIconFile=..\..\assets\crab.ico
+; O caranguejo no assistente (100% e 200% de escala; gerado por scripts/icons.sh).
+WizardImageFile=wizard-100.bmp,wizard-200.bmp
+WizardSmallImageFile=wizard-small-100.bmp,wizard-small-200.bmp
+; Usa o idioma do Windows sem perguntar.
+ShowLanguageDialog=no
 UninstallDisplayIcon={app}\crab.ico
 UninstallDisplayName=Crab
 Compression=lzma2/max
