@@ -167,6 +167,7 @@ impl crate::service::Backend for Control {
             paused: *self.paused.borrow(),
             autostart: crate::autostart::is_enabled(),
             latency_ms: if connected { self.latency.ms() } else { None },
+            elevated: None,
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
         }
@@ -187,31 +188,36 @@ impl crate::service::Backend for Control {
             }
             Cmd::Quit => self.quit(),
             Cmd::Update => crate::update::start_update(),
-            Cmd::SetSide(_) | Cmd::SetSwitchKey(_) | Cmd::AnswerPairing(_) => {}
+            Cmd::SetSide(_) | Cmd::SetSwitchKey(_) | Cmd::AnswerPairing(_) | Cmd::Elevate => {}
         }
     }
 }
 
-pub async fn run(control: Arc<Control>) -> Result<()> {
+pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
     let identity = Identity::load_or_create(&config::data_dir()?)?;
     let name = control.name.clone();
 
-    let portal = PortalSession::open().await?;
-    let mut injector = Injector::start(portal.connect_eis().await?).await?;
-    timeout(Duration::from_secs(5), injector.wait_ready())
-        .await
-        .context("nenhum teclado do EIS ficou pronto")??;
+    let (injector, clipboard) = if dry_run {
+        warn!("dry-run: nada é injetado nem vai para o clipboard; só o log");
+        (Injector::dry_run(), None)
+    } else {
+        let portal = PortalSession::open().await?;
+        let mut injector = Injector::start(portal.connect_eis().await?).await?;
+        timeout(Duration::from_secs(5), injector.wait_ready())
+            .await
+            .context("nenhum teclado do EIS ficou pronto")??;
+        let clipboard = if portal.clipboard_enabled {
+            Some(Arc::new(
+                TextClipboard::start(portal.clipboard, portal.session.clone()).await?,
+            ))
+        } else {
+            warn!("o portal não liberou o clipboard; só teclado e mouse");
+            None
+        };
+        (injector, clipboard)
+    };
     info!(screens = ?injector.screens(), "injeção pronta");
     *control.screens.lock().unwrap() = injector.screens();
-
-    let clipboard = if portal.clipboard_enabled {
-        Some(Arc::new(
-            TextClipboard::start(portal.clipboard, portal.session.clone()).await?,
-        ))
-    } else {
-        warn!("o portal não liberou o clipboard; só teclado e mouse");
-        None
-    };
     let mut clip_changes = clipboard.as_ref().and_then(|c| c.take_changes());
 
     let mut paused = control.paused.subscribe();

@@ -28,8 +28,10 @@ Baixe da [página de releases](https://github.com/herlondf/crab/releases) (ou
 - instala por usuário, sem pedir administrador, em `%LOCALAPPDATA%\Programs\Crab`;
 - põe o Crab no menu Iniciar (e, se quiser, na área de trabalho e no PATH);
 - liga o início com o Windows, sem janela;
-- libera o Crab no firewall: é o único passo que pede permissão de administrador (um aviso do
-  UAC). Sem ele o Fedora não conecta;
+- prepara o Windows: libera o Crab no firewall e faz o servidor iniciar **com privilégios de
+  administrador** (uma tarefa agendada no login). É o único passo que pede permissão (um aviso
+  do UAC, só na primeira instalação). Sem ele o Fedora não conecta, e com um programa aberto
+  como administrador em foco (ex.: Delphi) o Windows esconde o teclado e o mouse do Crab;
 - abre o Crab no fim.
 
 O instalador não é assinado: o SmartScreen pede "Mais informações → Executar assim mesmo".
@@ -141,6 +143,7 @@ server = "auto"          # ou "192.168.0.10" / "192.168.0.10:24801"
 | --- | --- |
 | `nenhum servidor achado por mDNS` | O servidor está rodando? O firewall do Windows liberou o Crab? Teste com `crab client --server IP` (o IP aparece no log do servidor e em `crab info`) |
 | `o certificado do servidor ... não é o do pareamento` | O servidor foi reinstalado ou trocou de máquina. `crab unpair` no Fedora e conecte de novo |
+| Com o Delphi (ou outro programa aberto como administrador) em foco o Crab para de trocar e o teclado some | O Crab precisa rodar elevado. A janela mostra "O Crab não está rodando como administrador": clique em **Corrigir**. Sem privilégios, o Crab ao menos devolve o foco ao Windows quando um programa elevado ganha o foco |
 | O cursor trava no Fedora | Veja a latência na janela/log. No Wi-Fi, desligue a economia de energia da placa (`nmcli connection modify <rede> 802-11-wireless.powersave 2` e reconecte) ou use cabo |
 | Tecla presa ou duplicada | Rode os dois com `RUST_LOG=crab=trace` e compare os eventos `tecla` dos dois lados |
 | O cursor não passa para o Fedora | Veja `client_side`. Com mais de uma tela no Windows, a borda é a da área de todas as telas |
@@ -152,6 +155,8 @@ server = "auto"          # ou "192.168.0.10" / "192.168.0.10:24801"
 
 - No Windows, telas de UAC, de login e de bloqueio rodam numa área protegida. O hook não pega
   nada ali; nessas telas o teclado fica no Windows.
+- O servidor do Windows precisa rodar elevado para enxergar o teclado com programas abertos
+  como administrador em foco (o instalador cuida disso).
 - Com o foco no Fedora, o cursor do Windows fica parado no meio da tela do Windows.
 - `Ctrl+Alt+Del` sempre vai para o Windows.
 - Só texto no clipboard, até 1 MiB.

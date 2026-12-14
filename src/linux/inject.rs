@@ -96,6 +96,36 @@ impl Injector {
         Ok(Self { tx, ready, screens })
     }
 
+    /// Injetor de diagnóstico (`crab client --dry-run`): não toca no sistema, só registra no
+    /// log o que seria injetado. Tela de 1920x1080.
+    pub fn dry_run() -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Input>();
+        let (_ready_tx, ready) = watch::channel(true);
+        let (_screens_tx, screens) = watch::channel(vec![Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }]);
+        tokio::spawn(async move {
+            let mut moves = 0u64;
+            while let Some(input) = rx.recv().await {
+                match input {
+                    Input::MoveTo { .. } | Input::Motion { .. } => {
+                        moves += 1;
+                        if moves.is_multiple_of(200) {
+                            info!(moves, "dry-run: movimentos recebidos");
+                        }
+                    }
+                    other => info!(?other, "dry-run"),
+                }
+            }
+        });
+        std::mem::forget(_ready_tx);
+        std::mem::forget(_screens_tx);
+        Self { tx, ready, screens }
+    }
+
     pub fn send(&self, input: Input) -> Result<()> {
         if self.tx.send(input).is_err() {
             bail!("a conexão com o EIS foi encerrada");

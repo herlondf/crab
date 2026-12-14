@@ -19,6 +19,14 @@ pub trait Backend: Send + Sync + 'static {
 }
 
 /// Atende a janela enquanto o processo viver. Sem canal (outro serviço já atende), só avisa.
+/// Aviso de "vou sair" para todas as janelas conectadas.
+static CLOSING: std::sync::OnceLock<tokio::sync::broadcast::Sender<()>> =
+    std::sync::OnceLock::new();
+
+fn closing() -> &'static tokio::sync::broadcast::Sender<()> {
+    CLOSING.get_or_init(|| tokio::sync::broadcast::channel(4).0)
+}
+
 pub fn spawn(backend: Arc<dyn Backend>, status: watch::Receiver<Status>) {
     tokio::spawn(async move {
         let mut listener = match Listener::bind().await {
@@ -74,10 +82,18 @@ async fn session(
     });
 
     let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut closing_rx = closing().subscribe();
     loop {
         let mut send_state = false;
         tokio::select! {
             cmd = cmds.recv() => match cmd {
+                Some(Cmd::Quit) => {
+                    // Fecha as janelas antes de sair (elas seguram o crab.exe no Windows).
+                    info!("saindo a pedido da janela ou do `crab stop`");
+                    let _ = closing().send(());
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    backend.handle(Cmd::Quit);
+                }
                 Some(cmd) => {
                     info!(?cmd, "comando da janela");
                     backend.handle(cmd);
@@ -85,6 +101,10 @@ async fn session(
                 }
                 None => break,
             },
+            _ = closing_rx.recv() => {
+                let _ = write_frame(&mut wr, &Event::Closing).await;
+                break;
+            }
             changed = status.changed() => {
                 if changed.is_err() { break; }
                 send_state = true;
@@ -150,6 +170,7 @@ mod tests {
                 paused: false,
                 autostart: None,
                 latency_ms: None,
+                elevated: None,
                 update_available: None,
                 update_status: None,
             }

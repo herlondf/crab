@@ -140,6 +140,76 @@ pub fn set_switch_key(name: &str) -> bool {
     true
 }
 
+/// Proteção para o servidor sem privilégios: se uma janela elevada (aberta como administrador)
+/// ganhar o foco com o foco do Crab no cliente, o hook fica cego e o foco ficaria preso. Volta
+/// o foco ao Windows. Chamado a cada 250 ms pela bandeja. `true` se devolveu.
+pub fn guard_elevated_foreground() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if *ELEVATED.get_or_init(super::admin::is_elevated) {
+        return false;
+    }
+    let Some(hooks) = HOOKS.get() else {
+        return false;
+    };
+    if !hooks.focus.lock().unwrap().is_remote() || !foreground_is_elevated() {
+        return false;
+    }
+    let out = hooks.focus.lock().unwrap().release();
+    apply(hooks, out);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        warn!(
+            "uma janela aberta como administrador ganhou o foco: o Crab sem privilégios não vê o teclado dela; o foco voltou ao Windows. Use \"Corrigir\" na janela do Crab."
+        );
+    }
+    true
+}
+
+fn foreground_is_elevated() -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+        System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
+    // SAFETY: handles abertos aqui e fechados no fim; buffers locais.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut token = HANDLE::default();
+        // Sem acesso ao token de um processo elevado: conta como elevado.
+        let elevated = if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_ok() {
+            let mut e = TOKEN_ELEVATION::default();
+            let mut len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut e as *mut _ as *mut _),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            ok && e.TokenIsElevated != 0
+        } else {
+            true
+        };
+        let _ = CloseHandle(process);
+        elevated
+    }
+}
+
 /// Solta o console quando o servidor roda em segundo plano.
 pub fn detach_console() {
     // SAFETY: sem pré-condições; falha se não houver console, o que não importa.

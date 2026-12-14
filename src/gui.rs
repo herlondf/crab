@@ -136,6 +136,7 @@ async fn channel(
                         model.lock().unwrap().state = Some(*s);
                         repaint();
                     }
+                    Some(Event::Closing) => std::process::exit(0),
                     Some(Event::Log(lines)) => {
                         let mut m = model.lock().unwrap();
                         for l in lines {
@@ -394,6 +395,32 @@ impl App {
     }
 
     fn server_view(&mut self, ui: &mut egui::Ui, s: &State) {
+        if s.elevated == Some(false) {
+            egui::Frame::new()
+                .fill(AMBER.gamma_multiply(0.12))
+                .stroke(Stroke::new(1.0, AMBER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("O Crab não está rodando como administrador").strong());
+                    ui.label(
+                        RichText::new(
+                            "Com um programa aberto como administrador em foco (ex.: Delphi), o Windows esconde o teclado e o mouse do Crab. Corrigir pede permissão uma vez e passa a iniciar o Crab com privilégios.",
+                        )
+                        .weak(),
+                    );
+                    ui.add_space(4.0);
+                    let fix = egui::Button::new(
+                        RichText::new("Corrigir").color(Color32::WHITE).strong(),
+                    )
+                    .fill(RED);
+                    if ui.add(fix).clicked() {
+                        self.send(Cmd::Elevate);
+                    }
+                });
+            ui.add_space(10.0);
+        }
         if let Status::Pairing { peer, code } = &s.status {
             egui::Frame::new()
                 .fill(AMBER.gamma_multiply(0.15))

@@ -51,6 +51,9 @@ pub struct State {
     pub autostart: Option<bool>,
     /// Tempo de ida e volta até o outro lado (média recente), quando conectado.
     pub latency_ms: Option<u32>,
+    /// Servidor no Windows: roda como administrador? (Sem isso, programas elevados ficam
+    /// sem teclado e mouse compartilhados.) `None` fora do Windows.
+    pub elevated: Option<bool>,
     /// Versão nova publicada, se houver.
     pub update_available: Option<String>,
     /// Andamento ou erro da atualização.
@@ -71,6 +74,8 @@ pub enum Cmd {
     AnswerPairing(bool),
     /// Baixar e instalar a versão nova.
     Update,
+    /// Windows: pedir administrador (UAC) e reiniciar o servidor elevado.
+    Elevate,
     Quit,
 }
 
@@ -78,6 +83,8 @@ pub enum Cmd {
 pub enum Event {
     State(Box<State>),
     Log(Vec<String>),
+    /// O Crab vai sair (atualização, desinstalação): a janela fecha junto.
+    Closing,
 }
 
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -134,6 +141,8 @@ pub struct Listener {
     inner: tokio::net::UnixListener,
     #[cfg(windows)]
     next: tokio::net::windows::named_pipe::NamedPipeServer,
+    #[cfg(windows)]
+    sa: pipe_security::Attributes,
 }
 
 impl Listener {
@@ -153,12 +162,16 @@ impl Listener {
         #[cfg(windows)]
         {
             use tokio::net::windows::named_pipe::ServerOptions;
-            match ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(pipe_name())
-            {
-                Ok(next) => Ok(Some(Self { next })),
+            let sa = pipe_security::new()?;
+            // SAFETY: `sa` vive até o fim da chamada.
+            let first = unsafe {
+                ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .reject_remote_clients(true)
+                    .create_with_security_attributes_raw(pipe_name(), sa.as_ptr())
+            };
+            match first {
+                Ok(next) => Ok(Some(Self { next, sa })),
                 // Acesso negado: o pipe já existe (outro serviço).
                 Err(e) if e.raw_os_error() == Some(5) => Ok(None),
                 Err(e) => Err(e.into()),
@@ -176,13 +189,116 @@ impl Listener {
         {
             use tokio::net::windows::named_pipe::ServerOptions;
             self.next.connect().await?;
-            let next = ServerOptions::new()
-                .reject_remote_clients(true)
-                .create(pipe_name())?;
+            // SAFETY: `self.sa` vive tanto quanto o Listener.
+            let next = unsafe {
+                ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create_with_security_attributes_raw(pipe_name(), self.sa.as_ptr())?
+            };
             Ok(Box::new(std::mem::replace(&mut self.next, next)))
         }
     }
 }
+
+/// O pipe aceita só o usuário (e o sistema e os administradores), com rótulo de integridade
+/// média: o servidor elevado cria o pipe e a janela comum ainda consegue conectar.
+#[cfg(windows)]
+mod pipe_security {
+    use anyhow::{Context, Result};
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree},
+            Security::{
+                Authorization::{
+                    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                    SDDL_REVISION_1,
+                },
+                GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+                TOKEN_USER, TokenUser,
+            },
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+        core::{HSTRING, PWSTR},
+    };
+
+    pub struct Attributes {
+        sa: Box<SECURITY_ATTRIBUTES>,
+        sd: PSECURITY_DESCRIPTOR,
+    }
+
+    // O descritor é só lido pelo sistema ao criar cada instância do pipe.
+    unsafe impl Send for Attributes {}
+    unsafe impl Sync for Attributes {}
+
+    impl Attributes {
+        pub fn as_ptr(&self) -> *mut std::ffi::c_void {
+            &*self.sa as *const SECURITY_ATTRIBUTES as *mut std::ffi::c_void
+        }
+    }
+
+    impl Drop for Attributes {
+        fn drop(&mut self) {
+            // SAFETY: alocado por ConvertStringSecurityDescriptorToSecurityDescriptorW.
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.sd.0)));
+            }
+        }
+    }
+
+    pub fn user_sid() -> Result<String> {
+        // SAFETY: token do próprio processo; buffer do tamanho pedido pelo sistema.
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+            let mut len = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+            let mut buf = vec![0u8; len as usize];
+            let r = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                len,
+                &mut len,
+            );
+            let _ = CloseHandle(token);
+            r?;
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut s = PWSTR::null();
+            ConvertSidToStringSidW(user.User.Sid, &mut s)?;
+            let sid = s.to_string()?;
+            let _ = LocalFree(Some(HLOCAL(s.0.cast())));
+            Ok(sid)
+        }
+    }
+
+    pub fn new() -> Result<Attributes> {
+        let sid = user_sid().context("SID do usuário")?;
+        let sddl = HSTRING::from(format!(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})S:(ML;;NW;;;ME)"
+        ));
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: a string vive até o fim; o descritor é liberado no Drop.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &sddl,
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )?;
+        }
+        Ok(Attributes {
+            sa: Box::new(SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            }),
+            sd,
+        })
+    }
+}
+
+#[cfg(windows)]
+pub use pipe_security::user_sid;
 
 #[cfg(test)]
 mod tests {
@@ -217,6 +333,7 @@ mod tests {
             paused: false,
             autostart: Some(true),
             latency_ms: Some(4),
+            elevated: Some(true),
             update_available: Some("0.5.0".into()),
             update_status: None,
         };

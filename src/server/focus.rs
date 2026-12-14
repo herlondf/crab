@@ -93,6 +93,16 @@ impl Focus {
         out
     }
 
+    /// Devolve o foco ao servidor agora, se estiver no cliente (proteção: o servidor ficou
+    /// sem ver o teclado).
+    pub fn release(&mut self) -> Out {
+        if self.remote {
+            self.leave()
+        } else {
+            Out::pass()
+        }
+    }
+
     /// Muda a tecla de troca (pela interface).
     pub fn set_switch_key(&mut self, code: u32) {
         self.switch_key = code;

@@ -44,6 +44,9 @@ enum Command {
         /// Endereço do servidor (`IP` ou `IP:porta`), sem procurar por mDNS.
         #[arg(long)]
         server: Option<String>,
+        /// Diagnóstico: conecta e registra no log o que chegaria, sem injetar nada.
+        #[arg(long, hide = true)]
+        dry_run: bool,
     },
     /// Abre a janela do Crab.
     Gui,
@@ -57,6 +60,29 @@ enum Command {
     Uninstall,
     /// Abre o Crab: liga o serviço se preciso e abre a janela (o que os atalhos fazem).
     Open,
+    /// Windows, como administrador: cria a tarefa de início elevado e acerta o firewall
+    /// (`install`), ou desfaz (`uninstall`). Usado pelo instalador e pela janela.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    SetupAdmin {
+        #[arg(value_parser = ["install", "uninstall"])]
+        action: String,
+        /// Conta que roda o Crab (`DOMÍNIO\usuário`). Padrão: a atual.
+        #[arg(long)]
+        user: Option<String>,
+        /// O crab.exe instalado. Padrão: este.
+        #[arg(long)]
+        exe: Option<std::path::PathBuf>,
+        /// Cria a tarefa desligada (sem "Iniciar com o Windows").
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Sobe o Crab em segundo plano, se não estiver rodando (sem abrir a janela).
+    #[command(hide = true)]
+    Start,
+    /// Pede ao Crab que está rodando que saia (as janelas fecham junto).
+    #[command(hide = true)]
+    Stop,
     /// Fase 0: abre a sessão do portal, digita uma tecla e testa o clipboard.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
@@ -98,6 +124,10 @@ fn main() -> Result<()> {
             hide_own_console();
             autostart::ensure_running();
             return gui::run();
+        }
+        Command::Start => {
+            autostart::ensure_running();
+            return Ok(());
         }
         _ => {}
     }
@@ -170,9 +200,13 @@ async fn run(command: Command) -> Result<()> {
             run_server(cfg, args).await
         }
         #[cfg(target_os = "linux")]
-        Command::Client { server } => {
+        Command::Client { server, dry_run } => {
             if let Some(server) = server {
                 cfg.client.server = server;
+            }
+            if dry_run {
+                let control = linux::client::Control::new(&cfg.client);
+                return linux::client::run(control, true).await;
             }
             run_client(&cfg).await
         }
@@ -187,8 +221,48 @@ async fn run(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Install => autostart::install(),
+        Command::Stop => {
+            match ipc::connect().await {
+                Ok(stream) => {
+                    let (_rd, mut wr) = tokio::io::split(stream);
+                    proto::write_frame(&mut wr, &ipc::Cmd::Quit).await?;
+                    // Espera o Crab sair e soltar o crab.exe.
+                    for _ in 0..30 {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        if ipc::connect().await.is_err() {
+                            break;
+                        }
+                    }
+                    println!("O Crab saiu.");
+                }
+                Err(_) => println!("O Crab não está rodando."),
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        Command::SetupAdmin {
+            action,
+            user,
+            exe,
+            disabled,
+        } => {
+            let exe = match exe {
+                Some(e) => e,
+                None => std::env::current_exe()?,
+            };
+            if action == "install" {
+                let user = user.unwrap_or_else(server::admin::current_user);
+                server::admin::install(&user, &exe)?;
+                if disabled {
+                    server::admin::set_task_enabled(false)?;
+                }
+                Ok(())
+            } else {
+                server::admin::uninstall(&exe)
+            }
+        }
         Command::Uninstall => autostart::uninstall(),
-        Command::Gui | Command::Open => unreachable!("tratados em main"),
+        Command::Gui | Command::Open | Command::Start => unreachable!("tratados em main"),
         #[cfg(target_os = "linux")]
         Command::Probe(args) => probe::run(args).await,
     }
@@ -200,7 +274,7 @@ async fn run_client(cfg: &Config) -> Result<()> {
     linux::tray::spawn(control.clone()).await;
     service::spawn(control.clone(), control.status.subscribe());
     update::spawn_checker();
-    linux::client::run(control).await
+    linux::client::run(control, false).await
 }
 
 #[cfg(windows)]
