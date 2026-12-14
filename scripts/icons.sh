@@ -21,4 +21,14 @@ for n in 16 24 32 48 64; do
     -depth 8 "RGBA:icons/pair-$n.rgba"
   rm -f "/tmp/crab-$n.png"
 done
-ls -la . icons
+# Imagens do assistente do instalador do Windows (Inno Setup), 100% e 200%.
+w=../packaging/windows
+for k in 100 200; do
+  W=$((164 * k / 100)); H=$((314 * k / 100)); C=$((120 * k / 100))
+  magick -size "${W}x${H}" xc:'#FDF2F2' \( -background none -density $((C * 3)) "$svg" -resize "${C}x${C}" \) \
+    -gravity center -geometry +0-$((20 * k / 100)) -composite -type TrueColor "BMP3:$w/wizard-$k.bmp"
+  s=$((55 * k / 100)); h=$((58 * k / 100))
+  magick -size "${s}x${h}" xc:white \( -background none -density $((s * 4)) "$svg" -resize "$((s - 4))x$((h - 4))" \) \
+    -gravity center -composite -type TrueColor "BMP3:$w/wizard-small-$k.bmp"
+done
+ls -la . icons "$w"

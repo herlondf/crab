@@ -28,8 +28,9 @@ use config::{Config, Side};
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
+    /// Sem comando: abre o Crab (como o atalho do menu).
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -84,21 +85,27 @@ struct ServerArgs {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Duplo clique no crab.exe: sem comando, abre o Crab em vez de piscar a ajuda num console.
+    let command = cli.command.unwrap_or(Command::Open);
     // A janela precisa da thread principal (exigência do winit); o canal dela roda à parte.
-    match cli.command {
-        Command::Gui => return gui::run(),
+    match command {
+        Command::Gui => {
+            hide_own_console();
+            return gui::run();
+        }
         Command::Open => {
+            hide_own_console();
             autostart::ensure_running();
             return gui::run();
         }
         _ => {}
     }
-    let background = matches!(&cli.command, Command::Server(a) if a.background);
+    let background = matches!(&command, Command::Server(a) if a.background);
     init_log(background)?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run(cli))
+        .block_on(run(command))
 }
 
 fn init_log(background: bool) -> Result<()> {
@@ -131,9 +138,27 @@ fn init_log(background: bool) -> Result<()> {
     Ok(())
 }
 
-async fn run(cli: Cli) -> Result<()> {
+/// Solta o console que o Windows criou só para o Crab (duplo clique no Explorer). Aberto de um
+/// terminal, o console é do terminal e fica.
+fn hide_own_console() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+        let mut ids = [0u32; 4];
+        // SAFETY: buffer local; a função só escreve nele.
+        let attached = unsafe { GetConsoleProcessList(&mut ids) };
+        if attached == 1 {
+            // SAFETY: sem pré-condições.
+            unsafe {
+                let _ = FreeConsole();
+            }
+        }
+    }
+}
+
+async fn run(command: Command) -> Result<()> {
     let mut cfg = Config::load()?;
-    match cli.command {
+    match command {
         Command::Server(args) => {
             if let Some(side) = args.client_side {
                 cfg.server.client_side = side;
