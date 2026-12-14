@@ -54,11 +54,7 @@ mod imp {
 
         firewall_rule(&exe);
 
-        // conhost --headless roda o programa de console sem abrir janela nenhuma.
-        let cmd = format!(
-            "conhost.exe --headless \"{}\" server --background",
-            exe.display()
-        );
+        let cmd = run_command(&exe);
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
         key.set_value("Crab", &cmd)?;
         println!("O servidor vai subir com o login do Windows.");
@@ -115,6 +111,36 @@ mod imp {
                  Ou rode `crab install` uma vez num terminal de administrador."
             ),
         }
+    }
+
+    fn run_command(exe: &std::path::Path) -> String {
+        // conhost --headless roda o programa de console sem abrir janela nenhuma.
+        format!(
+            "conhost.exe --headless \"{}\" server --background",
+            exe.display()
+        )
+    }
+
+    /// O início com o Windows está ligado?
+    pub fn is_enabled() -> bool {
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(RUN_KEY)
+            .and_then(|k| k.get_value::<String, _>("Crab"))
+            .is_ok()
+    }
+
+    /// Liga ou desliga o início com o Windows para o binário em execução (pela bandeja).
+    pub fn set_enabled(on: bool) -> Result<()> {
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN_KEY)?;
+        if on {
+            key.set_value("Crab", &run_command(&std::env::current_exe()?))?;
+        } else {
+            match key.delete_value("Crab") {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub fn uninstall() -> Result<()> {
@@ -183,6 +209,23 @@ WantedBy=graphical-session.target
         Ok(())
     }
 
+    /// `None` se o serviço não estiver instalado; senão, se ele sobe com a sessão.
+    pub fn is_enabled() -> Option<bool> {
+        if !unit_path().ok()?.exists() {
+            return None;
+        }
+        let out = std::process::Command::new("systemctl")
+            .args(["--user", "is-enabled", "crab.service"])
+            .output()
+            .ok()?;
+        Some(out.status.success())
+    }
+
+    /// Liga ou desliga o serviço com a sessão, sem parar nem iniciar o que está rodando.
+    pub fn set_enabled(on: bool) -> Result<()> {
+        systemctl(&[if on { "enable" } else { "disable" }, "crab.service"])
+    }
+
     pub fn uninstall() -> Result<()> {
         let path = unit_path()?;
         let _ = systemctl(&["disable", "--now", "crab.service"]);
@@ -233,3 +276,5 @@ mod imp {
 }
 
 pub use imp::{install, uninstall};
+#[cfg(any(windows, target_os = "linux"))]
+pub use imp::{is_enabled, set_enabled};

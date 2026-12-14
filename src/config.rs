@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::proto;
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -22,10 +22,11 @@ pub struct Config {
     pub client: ClientConfig,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ServerConfig {
     /// Nome mostrado ao cliente. Padrão: nome da máquina.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// De que lado do servidor fica o cliente.
     pub client_side: Side,
@@ -48,9 +49,10 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ClientConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// `auto` (procura por mDNS) ou `IP[:porta]`.
     pub server: String,
@@ -65,7 +67,7 @@ impl Default for ClientConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Side {
     Left,
@@ -82,6 +84,20 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("{}", path.display())),
         }
+    }
+}
+
+impl Config {
+    /// Grava o arquivo inteiro (as opções mudadas pela interface).
+    #[cfg_attr(not(windows), allow(dead_code))] // só a interface do Windows muda opções
+    pub fn save(&self) -> Result<()> {
+        let path = config_path()?;
+        std::fs::create_dir_all(path.parent().context("caminho sem pasta")?)?;
+        let text = format!(
+            "# Configuração do Crab. A interface da bandeja também grava aqui.\n\n{}",
+            toml::to_string_pretty(self)?
+        );
+        std::fs::write(&path, text).with_context(|| format!("{}", path.display()))
     }
 }
 
@@ -198,6 +214,18 @@ mod tests {
         assert_eq!(c.server.client_side, Side::Left);
         assert_eq!(c.server.switch_key, "Pause");
         assert_eq!(parse_addr(&c.client.server).unwrap().port(), 24801);
+    }
+
+    #[test]
+    fn grava_e_le_de_volta() {
+        let mut c = Config::default();
+        c.server.client_side = Side::Top;
+        c.server.switch_key = "Pause".into();
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.server.client_side, Side::Top);
+        assert_eq!(back.server.switch_key, "Pause");
+        assert_eq!(back.client.server, "auto");
     }
 
     #[test]

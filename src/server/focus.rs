@@ -82,6 +82,33 @@ impl Focus {
         self.remote
     }
 
+    /// Muda o lado do cliente (pela interface). Se o foco estiver no cliente, volta antes.
+    pub fn set_side(&mut self, side: Side) -> Out {
+        let out = if self.remote {
+            self.leave()
+        } else {
+            Out::pass()
+        };
+        self.side = side;
+        out
+    }
+
+    /// Muda a tecla de troca (pela interface).
+    pub fn set_switch_key(&mut self, code: u32) {
+        self.switch_key = code;
+    }
+
+    /// Esquece teclas e botões que o servidor acha apertados mas que o sistema diz que não
+    /// estão. Acontece quando o soltar ocorre numa tela protegida (UAC, bloqueio), onde o hook
+    /// não vê nada: sem isso, a borda pararia de trocar ("arrastando") ou a tecla iria para o
+    /// lado errado.
+    pub fn prune_local(&mut self, key_down: impl Fn(u32) -> bool, any_button_down: bool) {
+        self.local_keys.retain(|&code| key_down(code));
+        if !any_button_down {
+            self.local_buttons.clear();
+        }
+    }
+
     /// A tela do servidor mudou (monitor ligado, resolução).
     pub fn set_local(&mut self, local: Rect) {
         self.local = local;
@@ -475,6 +502,37 @@ mod tests {
         assert_eq!(f.wheel(0, 120), Out::pass());
         f.key(KEY_SCROLLLOCK, true);
         assert_eq!(f.wheel(0, 120).msgs, vec![Msg::Scroll { dx: 0, dy: 120 }]);
+    }
+
+    #[test]
+    fn mudar_o_lado_com_o_foco_no_cliente_devolve_o_foco() {
+        let mut f = focus();
+        f.motion(2559, 100);
+        let out = f.set_side(Side::Left);
+        assert_eq!(out.msgs, vec![Msg::Leave]);
+        assert!(!f.is_remote());
+        // Agora a borda direita não leva mais ao cliente; a esquerda leva.
+        assert_eq!(f.motion(2559, 100), Out::pass());
+        assert!(f.motion(0, 100).block);
+    }
+
+    #[test]
+    fn botao_solto_sem_o_hook_ver_nao_trava_a_borda() {
+        let mut f = focus();
+        f.button(BTN_LEFT, true); // o soltar se perdeu (tela do UAC)
+        assert_eq!(f.motion(2559, 500), Out::pass());
+        f.prune_local(|_| false, false);
+        assert!(f.motion(2559, 500).block);
+    }
+
+    #[test]
+    fn tecla_solta_sem_o_hook_ver_vai_para_o_cliente() {
+        let mut f = focus();
+        f.key(KEY_LEFTSHIFT, true); // soltar perdido
+        f.key(KEY_SCROLLLOCK, true);
+        f.key(KEY_SCROLLLOCK, false);
+        f.prune_local(|_| false, false);
+        assert_eq!(f.key(KEY_LEFTSHIFT, true).msgs.len(), 1);
     }
 
     #[test]

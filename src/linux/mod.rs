@@ -4,3 +4,4 @@ pub mod client;
 pub mod clipboard;
 pub mod inject;
 pub mod portal;
+pub mod tray;

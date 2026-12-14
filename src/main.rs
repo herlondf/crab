@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 mod autostart;
+mod brand;
 mod config;
 mod discovery;
 #[cfg_attr(not(windows), allow(dead_code))] // usado pelo hook do Windows
@@ -120,7 +121,9 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(server) = server {
                 cfg.client.server = server;
             }
-            linux::client::run(&cfg.client).await
+            let control = linux::client::Control::new();
+            linux::tray::spawn(control.clone()).await;
+            linux::client::run(&cfg.client, control).await
         }
         Command::Info => info(&cfg),
         Command::Unpair => {
@@ -142,7 +145,13 @@ async fn run(cli: Cli) -> Result<()> {
 #[cfg(windows)]
 async fn run_server(cfg: Config, _args: ServerArgs) -> Result<()> {
     let (platform, events) = server::windows::start(&cfg.server)?;
-    server::serve(&cfg.server, platform, events).await
+    let control = server::Control::new();
+    server::tray::spawn(
+        control.clone(),
+        cfg.server.client_side,
+        cfg.server.switch_key.clone(),
+    )?;
+    server::serve(&cfg.server, platform, events, control).await
 }
 
 #[cfg(not(windows))]
@@ -150,7 +159,7 @@ async fn run_server(cfg: Config, args: ServerArgs) -> Result<()> {
     tracing::warn!("fora do Windows o servidor é só uma demonstração para testar o cliente");
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let platform = std::sync::Arc::new(server::demo::Demo::new(tx, args.text, args.yes));
-    server::serve(&cfg.server, platform, rx).await
+    server::serve(&cfg.server, platform, rx, server::Control::new()).await
 }
 
 fn info(cfg: &Config) -> Result<()> {

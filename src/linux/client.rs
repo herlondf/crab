@@ -10,7 +10,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use tokio::{net::TcpStream, sync::mpsc, time::timeout};
+use tokio::{
+    net::TcpStream,
+    sync::{Notify, mpsc, watch},
+    time::timeout,
+};
 use tracing::{debug, info, warn};
 
 use super::{
@@ -19,6 +23,7 @@ use super::{
     portal::PortalSession,
 };
 use crate::{
+    brand::Status,
     config::{self, ClientConfig, Peer, Peers},
     discovery, netif,
     proto::{self, Msg},
@@ -45,7 +50,39 @@ impl std::fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
-pub async fn run(cfg: &ClientConfig) -> Result<()> {
+/// Nenhum servidor achado por mDNS.
+#[derive(Debug)]
+struct NotFound;
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "nenhum servidor achado por mDNS; o servidor está rodando? (ou defina `server` no config.toml)",
+        )
+    }
+}
+
+impl std::error::Error for NotFound {}
+
+/// O que a bandeja vê e faz com o cliente.
+pub struct Control {
+    pub status: watch::Sender<Status>,
+    pub paused: watch::Sender<bool>,
+    /// Derruba a conexão atual e procura de novo (depois de esquecer o servidor).
+    pub reconnect: Notify,
+}
+
+impl Control {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            status: watch::Sender::new(Status::Starting),
+            paused: watch::Sender::new(false),
+            reconnect: Notify::new(),
+        })
+    }
+}
+
+pub async fn run(cfg: &ClientConfig, control: Arc<Control>) -> Result<()> {
     let identity = Identity::load_or_create(&config::data_dir()?)?;
     let name = cfg.name.clone().unwrap_or_else(config::hostname);
 
@@ -66,27 +103,70 @@ pub async fn run(cfg: &ClientConfig) -> Result<()> {
     };
     let mut clip_changes = clipboard.as_ref().and_then(|c| c.take_changes());
 
+    let mut paused = control.paused.subscribe();
     let mut backoff = Duration::from_millis(500);
+    // Um erro igual ao anterior não vai de novo para o log (ex.: Windows desligado).
+    let mut last_error = String::new();
     loop {
+        if *paused.borrow_and_update() {
+            info!("pausado");
+            control.status.send_replace(Status::Paused);
+            injector.send(Input::ReleaseAll)?;
+            let _ = paused.wait_for(|p| !*p).await;
+            info!("retomado");
+        }
+        if !matches!(*control.status.borrow(), Status::Problem(_)) {
+            control.status.send_replace(Status::Searching);
+        }
+
         let started = Instant::now();
-        let result = connect_once(
-            cfg,
-            &identity,
-            &name,
-            &injector,
-            clipboard.as_deref(),
-            &mut clip_changes,
-        )
-        .await;
+        let result = tokio::select! {
+            r = connect_once(
+                cfg,
+                &identity,
+                &name,
+                &injector,
+                clipboard.as_deref(),
+                &mut clip_changes,
+                &control,
+            ) => Some(r),
+            _ = paused.wait_for(|p| *p) => None,
+            _ = control.reconnect.notified() => None,
+        };
         injector.send(Input::ReleaseAll)?;
+        let Some(result) = result else {
+            // Pausa ou "esquecer": volta ao começo na hora.
+            control.status.send_replace(Status::Searching);
+            backoff = Duration::from_millis(500);
+            continue;
+        };
+
         let mut wait = None;
+        if started.elapsed() > Duration::from_secs(10) {
+            last_error.clear(); // houve sessão: o próximo erro é novidade
+        }
         match result {
-            Ok(()) => info!("o servidor encerrou a conexão"),
+            Ok(()) => {
+                info!("o servidor encerrou a conexão");
+                control.status.send_replace(Status::Searching);
+                last_error.clear();
+            }
             Err(err) => {
-                warn!("{err:#}");
-                if err.downcast_ref::<Rejected>().is_some() {
+                let text = format!("{err:#}");
+                if text != last_error {
+                    warn!("{text}");
+                    last_error = text;
+                } else {
+                    debug!("{text}");
+                }
+                if let Some(rejected) = err.downcast_ref::<Rejected>() {
                     info!("tentando de novo em {} s", AFTER_REJECT.as_secs());
+                    control
+                        .status
+                        .send_replace(Status::Problem(format!("Recusado: {}", rejected.0)));
                     wait = Some(AFTER_REJECT);
+                } else {
+                    control.status.send_replace(Status::Searching);
                 }
             }
         }
@@ -94,14 +174,21 @@ pub async fn run(cfg: &ClientConfig) -> Result<()> {
         if started.elapsed() > Duration::from_secs(10) {
             backoff = Duration::from_millis(500);
         }
-        tokio::time::sleep(wait.unwrap_or(backoff)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(wait.unwrap_or(backoff)) => {}
+            _ = control.reconnect.notified() => {}
+            _ = paused.wait_for(|p| *p) => {}
+        }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
-async fn find_server(cfg: &ClientConfig, pinned: Option<&Peer>) -> Result<SocketAddr> {
+/// O endereço do servidor e um nome para mostrar.
+async fn find_server(cfg: &ClientConfig, pinned: Option<&Peer>) -> Result<(SocketAddr, String)> {
     if cfg.server != "auto" {
-        return config::parse_addr(&cfg.server);
+        let addr = config::parse_addr(&cfg.server)?;
+        let name = pinned.map_or_else(|| addr.ip().to_string(), |p| p.name.clone());
+        return Ok((addr, name));
     }
     let found = discovery::find(
         Duration::from_secs(3),
@@ -109,16 +196,14 @@ async fn find_server(cfg: &ClientConfig, pinned: Option<&Peer>) -> Result<Socket
     )
     .await?;
     let Some(first) = found.first() else {
-        bail!(
-            "nenhum servidor achado por mDNS; o servidor está rodando? (ou defina `server` no config.toml)"
-        );
+        return Err(NotFound.into());
     };
     if pinned.is_none() && found.len() > 1 {
         let names: Vec<_> = found.iter().map(|f| f.name.as_str()).collect();
         warn!(?names, "mais de um servidor na rede; usando o primeiro");
     }
     debug!(name = %first.name, addr = %first.addr, "servidor achado");
-    Ok(first.addr)
+    Ok((first.addr, first.name.clone()))
 }
 
 async fn connect_once(
@@ -128,9 +213,10 @@ async fn connect_once(
     injector: &Injector,
     clipboard: Option<&TextClipboard>,
     clip_changes: &mut Option<mpsc::UnboundedReceiver<()>>,
+    control: &Control,
 ) -> Result<()> {
     let peers = Peers::load()?;
-    let addr = find_server(cfg, peers.server.as_ref()).await?;
+    let (addr, found_name) = find_server(cfg, peers.server.as_ref()).await?;
 
     let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
@@ -178,6 +264,10 @@ async fn connect_once(
         info!("  Pareamento: código {code}");
         info!("  Confirme no servidor se o código for o mesmo.");
         info!("==============================================");
+        control.status.send_replace(Status::Pairing {
+            peer: found_name.clone(),
+            code: code.clone(),
+        });
         notify(
             "Crab: pareamento",
             &format!("Código {code}. Confirme no Windows se aparecer o mesmo código."),
@@ -202,6 +292,9 @@ async fn connect_once(
         info!(server = %server_name, "pareado");
     }
     info!(server = %server_name, %addr, "conectado");
+    control.status.send_replace(Status::Connected {
+        peer: server_name.clone(),
+    });
 
     // Leitura numa task: `read_msg` não pode ser cancelado no meio.
     let (in_tx, mut incoming) = mpsc::unbounded_channel();
@@ -312,13 +405,11 @@ fn apply(injector: &Injector, msg: Msg) -> Result<()> {
 
 /// Notificação na área de trabalho. Como serviço, o cliente não tem terminal para mostrar o
 /// código de pareamento.
-fn notify(title: &str, body: &str) {
+pub fn notify(title: &str, body: &str) {
+    let icon = super::tray::icon_path().unwrap_or_else(|| "input-keyboard".into());
     let spawned = std::process::Command::new("notify-send")
-        .args([
-            "--app-name=Crab",
-            "--icon=input-keyboard",
-            "--expire-time=120000",
-        ])
+        .args(["--app-name=Crab", "--expire-time=120000"])
+        .arg(format!("--icon={icon}"))
         .arg(title)
         .arg(body)
         .stdout(std::process::Stdio::null())

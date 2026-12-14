@@ -22,6 +22,7 @@ use windows::{
         },
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+            Input::KeyboardAndMouse::GetAsyncKeyState,
             WindowsAndMessaging::{
                 CallNextHookEx, DispatchMessageW, GetMessageW, GetSystemMetrics, IDYES,
                 KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED,
@@ -58,6 +59,25 @@ static HOOKS: OnceLock<Hooks> = OnceLock::new();
 /// Uma caixa de pareamento por vez. Ela continua aberta mesmo depois de o servidor desistir de
 /// esperar; enquanto estiver, novos pedidos são recusados em vez de empilhar caixas.
 static DIALOG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Virtual-key de cada tecla vista (keycode do evdev -> vk), para conferir com
+/// `GetAsyncKeyState` se ela ainda está apertada. Só o hook mexe aqui.
+static VK_OF: Mutex<Option<std::collections::HashMap<u32, u32>>> = Mutex::new(None);
+
+/// Confere com o Windows o que a [`Focus`] acha que está apertado do lado do servidor.
+fn prune(focus: &mut Focus) {
+    let vks = VK_OF.lock().unwrap();
+    // SAFETY: GetAsyncKeyState não tem pré-condições.
+    let down = |vk: u32| unsafe { GetAsyncKeyState(vk as i32) } < 0;
+    let key_down = |code: u32| {
+        vks.as_ref()
+            .and_then(|m| m.get(&code))
+            .is_some_and(|&vk| down(vk))
+    };
+    // Botões físicos (o esquerdo e o direito podem estar trocados nas configurações).
+    let any_button = [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().any(down);
+    focus.prune_local(key_down, any_button);
+}
 
 /// O texto que veio do cliente e foi posto no clipboard, para não devolvê-lo.
 static LAST_REMOTE_CLIP: Mutex<Option<String>> = Mutex::new(None);
@@ -101,6 +121,23 @@ pub fn start(cfg: &ServerConfig) -> Result<(Arc<dyn Platform>, mpsc::UnboundedRe
         .spawn(move || clipboard_watch(tx))?;
 
     Ok((Arc::new(WinPlatform), rx))
+}
+
+/// Muda o lado do cliente na hora (pela bandeja).
+pub fn set_side(side: crate::config::Side) {
+    if let Some(hooks) = HOOKS.get() {
+        let out = hooks.focus.lock().unwrap().set_side(side);
+        apply(hooks, out);
+    }
+}
+
+/// Muda a tecla de troca na hora (pela bandeja). `false` se o nome não existir.
+pub fn set_switch_key(name: &str) -> bool {
+    let (Some(hooks), Some(code)) = (HOOKS.get(), keymap::switch_key(name)) else {
+        return false;
+    };
+    hooks.focus.lock().unwrap().set_switch_key(code);
+    true
 }
 
 /// Solta o console quando o servidor roda em segundo plano.
@@ -210,6 +247,12 @@ fn handle_key(hooks: &Hooks, info: &KBDLLHOOKSTRUCT) -> bool {
         }
         return focus.is_remote();
     };
+    VK_OF
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(code, info.vkCode);
+    prune(&mut focus);
     let out = focus.key(code, pressed);
     drop(focus);
     tracing::trace!(
@@ -243,6 +286,7 @@ fn handle_mouse(hooks: &Hooks, message: u32, info: &MSLLHOOKSTRUCT) -> bool {
         WM_MOUSEMOVE => {
             let screen = virtual_screen();
             focus.set_local(screen);
+            prune(&mut focus);
             focus.motion(info.pt.x, info.pt.y)
         }
         WM_LBUTTONDOWN => focus.button(ev::BTN_LEFT, true),
