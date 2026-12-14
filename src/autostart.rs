@@ -97,14 +97,16 @@ mod imp {
                 "dir=in",
                 "action=allow",
                 "enable=yes",
-                "profile=private,domain",
+                // Qualquer perfil: muita rede de casa fica como "Pública". A conexão já exige
+                // TLS e pareamento.
+                "profile=any",
             ])
             .arg(format!("program={}", exe.display()))
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         match added {
             Ok(out) if out.status.success() => {
-                println!("Regra do firewall criada (redes privadas e de domínio).")
+                println!("Regra do firewall criada.")
             }
             _ => println!(
                 "Não deu para criar a regra do firewall (precisa de administrador).\n\

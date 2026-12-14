@@ -60,16 +60,15 @@ jobs:
       - name: Empacotar (.tar.gz)
         if: runner.os == 'Linux'
         run: |
-          v=$(scripts/version.sh)
           mkdir dist
-          tar -C target/release -czf "dist/crab-$v-linux-x86_64.tar.gz" crab
-      - name: Empacotar (.zip)
+          tar -C target/release -czf dist/crab-linux-x86_64.tar.gz crab
+      # O mesmo script do Spider: confere o runtime do C e gera o instalador (Inno Setup) e o zip.
+      - name: Empacotar (instalador e .zip)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"$' | Select-Object -First 1).Matches.Groups[1].Value
-          New-Item -ItemType Directory dist | Out-Null
-          Compress-Archive -Path target/release/crab.exe -DestinationPath "dist/crab-$v-windows-x86_64.zip"
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          scripts/package-windows.ps1 -Strict
       - uses: actions/upload-artifact@v4
         with:
           name: crab-${{ matrix.name }}
@@ -129,8 +128,8 @@ jobs:
           {
             echo "## Instalar"
             echo
-            echo "- **Windows** (servidor, onde ficam o teclado e o mouse): extraia \`crab-$v-windows-x86_64.zip\` e rode \`crab.exe install\` num terminal. Ele copia o programa para \`%LOCALAPPDATA%\\Programs\\crab\`, liga o início com o login e já inicia o servidor. Se o Windows perguntar pelo firewall, permita em **Redes privadas**."
-            echo "- **Fedora** (cliente, Wayland): extraia \`crab-$v-linux-x86_64.tar.gz\`, rode \`./crab client\` uma vez no terminal (aceite o controle remoto e confira o código de pareamento) e depois \`./crab install\` (copia para \`~/.local/bin\` e cria o serviço \`crab.service\`)."
+            echo "- **Windows** (servidor, onde ficam o teclado e o mouse): baixe e rode \`crab-windows-x86_64-setup.exe\`. Ele instala sem pedir administrador, põe o Crab no menu Iniciar, liga o início com o Windows, libera o firewall (só esse passo pede permissão) e abre o Crab no fim. O instalador não é assinado: o SmartScreen pede \"Mais informações → Executar assim mesmo\". Quem preferir o programa solto: \`crab-windows-x86_64.zip\` e \`crab.exe install\`."
+            echo "- **Fedora** (cliente, Wayland): extraia \`crab-linux-x86_64.tar.gz\` e rode \`./crab install\` (copia para \`~/.local/bin\`, põe o Crab no menu de aplicativos e liga o serviço). Abra o Crab pelo menu para ver a janela e parear."
             echo
             echo "Pela linha de comando: \`gh release download v$v -R $GITHUB_REPOSITORY\`. Confira os arquivos com \`SHA256SUMS\`."
             echo

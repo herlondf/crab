@@ -1,0 +1,5 @@
+# Windows: o runtime do C vai dentro do crab.exe, para rodar num Windows limpo sem o
+# Visual C++ Redistributable ("VCRUNTIME140.dll não foi encontrado").
+# scripts/package-windows.ps1 confere com o dumpbin.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

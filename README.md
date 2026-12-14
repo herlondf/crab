@@ -20,46 +20,41 @@ Fedora 45 com KDE Plasma 6.8 no Wayland.
 
 ## Instalação
 
-Baixe o pacote do sistema na [página de releases](https://github.com/herlondf/crab/releases)
-(`crab-X.Y.Z-windows-x86_64.zip` e `crab-X.Y.Z-linux-x86_64.tar.gz`; confira com `SHA256SUMS`)
-ou pela linha de comando com `gh release download -R herlondf/crab`. Também dá para compilar,
-veja [Desenvolvimento](#desenvolvimento).
+Baixe da [página de releases](https://github.com/herlondf/crab/releases) (ou
+`gh release download -R herlondf/crab`; confira com `SHA256SUMS`).
 
-**No Fedora (cliente)**, numa sessão gráfica:
+**No Windows (servidor)**: rode `crab-windows-x86_64-setup.exe`. O instalador:
 
-```sh
-crab client          # primeira vez: no terminal, para ver o pareamento
-```
+- instala por usuário, sem pedir administrador, em `%LOCALAPPDATA%\Programs\Crab`;
+- põe o Crab no menu Iniciar (e, se quiser, na área de trabalho e no PATH);
+- liga o início com o Windows, sem janela;
+- libera o Crab no firewall: é o único passo que pede permissão de administrador (um aviso do
+  UAC). Sem ele o Fedora não conecta;
+- abre o Crab no fim.
 
-1. O KDE (ou GNOME) pergunta se o Crab pode controlar o teclado e o mouse. Aceite. A permissão
-   fica salva; nas próximas vezes não pergunta.
-2. O cliente procura o servidor na rede e mostra um **código de 6 dígitos** (também numa
-   notificação).
+O instalador não é assinado: o SmartScreen pede "Mais informações → Executar assim mesmo".
+Atualizar é rodar o instalador novo; "Adicionar ou remover programas" desinstala (e tira a
+regra do firewall e o início automático). Quem preferir o programa solto tem o
+`crab-windows-x86_64.zip`: extraia e rode `crab.exe install`.
 
-**No Windows (servidor)**:
-
-```bat
-crab server
-```
-
-3. Aparece uma caixa com o nome do Fedora e o mesmo código. Se for igual, clique em **Sim**.
-4. Se o Windows perguntar pelo firewall, permita em **Redes privadas**.
-
-Pronto. Passe o cursor pela borda direita da tela do Windows, ou aperte `ScrollLock`.
-
-Para ficar ligado sempre, feche os dois e rode em cada máquina:
+**No Fedora (cliente)**: extraia `crab-linux-x86_64.tar.gz` e rode
 
 ```sh
-crab install
+./crab install
 ```
 
-- Windows: copia para `%LOCALAPPDATA%\Programs\crab\`, põe o Crab no menu Iniciar, sobe com
-  o login (sem janela) e já inicia. Rodando como administrador, cria a regra do firewall.
-- Fedora: copia para `~/.local/bin/crab`, cria o serviço de usuário `crab.service` e põe o
-  Crab no menu de aplicativos (busque por "crab", "teclado" ou "mouse"). Abrir pelo menu liga
-  o serviço, se preciso, e abre a janela.
+Ele copia para `~/.local/bin/crab`, põe o Crab no menu de aplicativos (busque por "crab",
+"teclado" ou "mouse") e liga o serviço de usuário `crab.service`. Na primeira vez o KDE (ou
+GNOME) pergunta se o Crab pode controlar o teclado e o mouse: aceite, a permissão fica salva.
 
-`crab uninstall` desfaz.
+**Parear**: com os dois rodando, o Fedora acha o Windows sozinho e os dois mostram um **código
+de 6 dígitos** (no Windows, na janela do Crab e numa caixa; no Fedora, numa notificação e na
+janela). Se for o mesmo, clique em **Aceitar** no Windows. Depois, na janela do Windows, arraste
+o Fedora para o lado em que ele fica na sua mesa.
+
+Pronto. Passe o cursor pela borda da tela do Windows, ou aperte `ScrollLock`.
+
+`crab uninstall` desfaz o `crab install` (nos dois sistemas).
 
 ## Interface
 
