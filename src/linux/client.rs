@@ -35,6 +35,10 @@ const PAIRING_TIMEOUT: Duration = Duration::from_secs(130);
 const PING_EVERY: Duration = Duration::from_secs(2);
 const DEAD_AFTER: Duration = Duration::from_secs(7);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
+/// Média acima disso vira aviso no log (no máximo um a cada 5 minutos). A janela mostra o
+/// valor sempre.
+const SLOW_RTT_MS: f64 = 100.0;
+const SLOW_WARN_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Espera depois de o servidor recusar, para não encher a tela dele de pedidos.
 const AFTER_REJECT: Duration = Duration::from_secs(60);
 
@@ -73,6 +77,8 @@ pub struct Control {
     /// Servidor a usar: `auto` (mDNS) ou `IP[:porta]`. A janela muda na hora.
     pub server: watch::Sender<String>,
     name: String,
+    /// Tempo de ida e volta até o servidor.
+    latency: crate::proto::Latency,
     /// Telas deste computador, pelo EIS.
     screens: std::sync::Mutex<Vec<crate::proto::Rect>>,
 }
@@ -85,6 +91,7 @@ impl Control {
             reconnect: Notify::new(),
             server: watch::Sender::new(cfg.server.clone()),
             name: cfg.name.clone().unwrap_or_else(config::hostname),
+            latency: Default::default(),
             screens: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -159,6 +166,9 @@ impl crate::service::Backend for Control {
                 .collect(),
             paused: *self.paused.borrow(),
             autostart: crate::autostart::is_enabled(),
+            latency_ms: if connected { self.latency.ms() } else { None },
+            update_available: crate::update::state().available,
+            update_status: crate::update::state().status,
         }
     }
 
@@ -176,6 +186,7 @@ impl crate::service::Backend for Control {
                 }
             }
             Cmd::Quit => self.quit(),
+            Cmd::Update => crate::update::start_update(),
             Cmd::SetSide(_) | Cmd::SetSwitchKey(_) | Cmd::AnswerPairing(_) => {}
         }
     }
@@ -411,36 +422,65 @@ async fn connect_once(
     let mut last_seen = Instant::now();
     let mut ping_sent: Option<Instant> = None;
     let mut pings = 0u32;
+    let mut last_slow_warning: Option<Instant> = None;
     let result: Result<()> = async {
         loop {
             tokio::select! {
-                msg = incoming.recv() => {
+                first = incoming.recv() => {
                     last_seen = Instant::now();
-                    let msg = match msg {
-                        Some(Ok(Some(msg))) => msg,
-                        Some(Ok(None)) | None => return Ok(()),
-                        Some(Err(err)) => return Err(err),
-                    };
-                    match msg {
-                        Msg::Ping => proto::write_msg(&mut wr, &Msg::Pong).await?,
-                        Msg::Pong => {
-                            if let Some(sent) = ping_sent.take() {
-                                let rtt = sent.elapsed();
-                                // A cada ~30 s em debug; acima de 20 ms sempre avisa.
-                                if rtt > Duration::from_millis(20) {
-                                    warn!(?rtt, "rede lenta até o servidor");
-                                } else if pings % 15 == 1 {
-                                    debug!(?rtt, "tempo de ida e volta");
+                    // Pega também o que já chegou junto e junta os movimentos: só a posição
+                    // mais nova é injetada.
+                    let mut batch = Vec::new();
+                    let mut next = first;
+                    let mut ended = None;
+                    loop {
+                        match next {
+                            Some(Ok(Some(msg))) => batch.push(msg),
+                            Some(Ok(None)) | None => {
+                                ended = Some(Ok(()));
+                                break;
+                            }
+                            Some(Err(err)) => {
+                                ended = Some(Err(err));
+                                break;
+                            }
+                        }
+                        match incoming.try_recv() {
+                            Ok(m) => next = Some(m),
+                            Err(_) => break,
+                        }
+                    }
+                    for msg in proto::coalesce(batch) {
+                        match msg {
+                            Msg::Ping => proto::write_msg(&mut wr, &Msg::Pong).await?,
+                            Msg::Pong => {
+                                if let Some(sent) = ping_sent.take() {
+                                    let avg = control.latency.record(sent.elapsed());
+                                    // A média, não um ping solto; e no máximo um aviso a cada 5 min.
+                                    if avg > SLOW_RTT_MS
+                                        && last_slow_warning
+                                            .is_none_or(|t: Instant| t.elapsed() > SLOW_WARN_EVERY)
+                                    {
+                                        warn!(
+                                            "rede lenta até o servidor ({avg:.0} ms em média); o mouse pode travar. No Wi-Fi, veja a economia de energia da placa"
+                                        );
+                                        last_slow_warning = Some(Instant::now());
+                                    } else if pings % 15 == 1 {
+                                        debug!("tempo de ida e volta: {avg:.1} ms em média");
+                                    }
                                 }
                             }
-                        }
-                        Msg::Clipboard { text } => {
-                            if let Some(clipboard) = clipboard {
-                                debug!(bytes = text.len(), "clipboard do servidor");
-                                clipboard.write(text).await?;
+                            Msg::Clipboard { text } => {
+                                if let Some(clipboard) = clipboard {
+                                    debug!(bytes = text.len(), "clipboard do servidor");
+                                    clipboard.write(text).await?;
+                                }
                             }
+                            other => apply(injector, other)?,
                         }
-                        other => apply(injector, other)?,
+                    }
+                    if let Some(end) = ended {
+                        return end;
                     }
                 }
                 Some(()) = async {
@@ -474,6 +514,7 @@ async fn connect_once(
     }
     .await;
     reader.abort();
+    control.latency.clear();
     result
 }
 

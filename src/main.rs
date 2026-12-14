@@ -16,6 +16,7 @@ mod proto;
 mod server;
 mod service;
 mod tls;
+mod update;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -198,6 +199,7 @@ async fn run_client(cfg: &Config) -> Result<()> {
     let control = linux::client::Control::new(&cfg.client);
     linux::tray::spawn(control.clone()).await;
     service::spawn(control.clone(), control.status.subscribe());
+    update::spawn_checker();
     linux::client::run(control).await
 }
 
@@ -207,6 +209,7 @@ async fn run_server(cfg: Config, _args: ServerArgs) -> Result<()> {
     let control = server::Control::new(&cfg.server);
     server::tray::spawn(control.clone())?;
     service::spawn(control.clone(), control.status());
+    update::spawn_checker();
     server::serve(&cfg.server, platform, events, control).await
 }
 

@@ -50,6 +50,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 const PING_EVERY: Duration = Duration::from_secs(2);
 const DEAD_AFTER: Duration = Duration::from_secs(7);
+/// No máximo um envio de movimento a cada 4 ms (250 por segundo): um mouse de 1000 Hz não vira
+/// 1000 pacotes por segundo no Wi-Fi. Teclas e cliques não esperam.
+const MOTION_EVERY: Duration = Duration::from_millis(4);
+/// Buffer de envio pequeno: com a rede lenta, os movimentos velhos ficam no canal (onde se
+/// juntam) em vez de fazer fila no kernel.
+const SEND_BUFFER: usize = 32 * 1024;
 
 pub trait Platform: Send + Sync + 'static {
     /// Um cliente começou a sessão (`Some`, com a tela dele) ou saiu (`None`).
@@ -77,6 +83,8 @@ pub struct Control {
     current: Mutex<Option<Current>>,
     /// Resposta da janela ao pareamento em andamento.
     pair_answer: Mutex<Option<oneshot::Sender<bool>>>,
+    /// Tempo de ida e volta até o cliente.
+    latency: proto::Latency,
 }
 
 struct Current {
@@ -98,6 +106,7 @@ impl Control {
             switch_key: Mutex::new(cfg.switch_key.clone()),
             current: Mutex::new(None),
             pair_answer: Mutex::new(None),
+            latency: Default::default(),
         })
     }
 
@@ -237,6 +246,7 @@ pub async fn serve(
 impl Server {
     async fn handle(&self, tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor) -> Result<()> {
         tcp.set_nodelay(true)?;
+        let _ = socket2::SockRef::from(&tcp).set_send_buffer_size(SEND_BUFFER);
         let peer_addr = tcp.peer_addr()?;
         let tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
             .await
@@ -425,11 +435,30 @@ impl Server {
 
         let mut ping = tokio::time::interval(PING_EVERY);
         let mut last_seen = Instant::now();
+        let mut last_motion = Instant::now() - MOTION_EVERY;
+        let mut ping_sent: Option<Instant> = None;
+        self.control.latency.clear();
         let result: Result<()> = async {
             loop {
                 tokio::select! {
                     ev = events.recv() => match ev {
-                        Some(msg) => proto::write_msg(&mut wr, &msg).await?,
+                        Some(first) => {
+                            let mut batch = vec![first];
+                            drain(&mut events, &mut batch);
+                            // Só movimento e o último envio foi agora há pouco: espera o resto
+                            // dos 4 ms juntando mais (fica só a posição mais nova).
+                            let only_motion = batch.iter().all(|m| matches!(m, Msg::Motion { .. }));
+                            let since = last_motion.elapsed();
+                            if only_motion && since < MOTION_EVERY {
+                                tokio::time::sleep(MOTION_EVERY - since).await;
+                                drain(&mut events, &mut batch);
+                            }
+                            let batch = proto::coalesce(batch);
+                            if batch.iter().any(|m| matches!(m, Msg::Motion { .. })) {
+                                last_motion = Instant::now();
+                            }
+                            proto::write_batch(&mut wr, &batch).await?;
+                        }
                         None => bail!("a captura parou"),
                     },
                     msg = incoming.recv() => {
@@ -440,7 +469,11 @@ impl Server {
                                 self.platform.set_clipboard(text);
                             }
                             Some(Ok(Some(Msg::Ping))) => proto::write_msg(&mut wr, &Msg::Pong).await?,
-                            Some(Ok(Some(Msg::Pong))) => {}
+                            Some(Ok(Some(Msg::Pong))) => {
+                                if let Some(sent) = ping_sent.take() {
+                                    self.control.latency.record(sent.elapsed());
+                                }
+                            }
                             Some(Ok(Some(other))) => debug!(?other, "mensagem ignorada"),
                             Some(Ok(None)) | None => return Ok(()),
                             Some(Err(err)) => return Err(err),
@@ -451,6 +484,7 @@ impl Server {
                             bail!("o cliente parou de responder");
                         }
                         proto::write_msg(&mut wr, &Msg::Ping).await?;
+                        ping_sent = Some(Instant::now());
                     }
                     _ = &mut cancel => {
                         debug!("sessão encerrada (nova conexão ou pareamento esquecido)");
@@ -499,6 +533,9 @@ impl crate::service::Backend for Control {
             peers,
             paused: false,
             autostart: autostart_state(),
+            latency_ms: current.as_ref().and(self.latency.ms()),
+            update_available: crate::update::state().available,
+            update_status: crate::update::state().status,
         }
     }
 
@@ -525,6 +562,7 @@ impl crate::service::Backend for Control {
                 info!("saindo pela janela");
                 std::process::exit(0);
             }
+            Cmd::Update => crate::update::start_update(),
             Cmd::AnswerPairing(accept) => {
                 if let Some(tx) = self.pair_answer.lock().unwrap().take() {
                     let _ = tx.send(accept);
@@ -553,4 +591,13 @@ fn autostart_state() -> Option<bool> {
 #[cfg(not(windows))]
 fn autostart_state() -> Option<bool> {
     None
+}
+
+/// Pega o que já está esperando no canal, sem bloquear.
+fn drain(events: &mut mpsc::UnboundedReceiver<Msg>, batch: &mut Vec<Msg>) {
+    while batch.len() < 1024
+        && let Ok(m) = events.try_recv()
+    {
+        batch.push(m);
+    }
 }

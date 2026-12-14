@@ -88,7 +88,7 @@ pub fn server_name() -> ServerName<'static> {
 /// `ring` compila em qualquer lugar sem cmake/nasm. O aviso de obsoleto é só pela falta de
 /// troca de chaves pós-quântica, que não pesa para tráfego de LAN.
 #[allow(deprecated)]
-fn provider() -> Arc<CryptoProvider> {
+pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
