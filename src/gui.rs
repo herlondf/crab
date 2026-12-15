@@ -49,6 +49,10 @@ struct Model {
 }
 
 pub fn run() -> Result<()> {
+    // Uma janela só: se já houver uma, ela vem para a frente e esta sai.
+    if !first_window() {
+        return Ok(());
+    }
     let model = Arc::new(Mutex::new(Model::default()));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::default();
@@ -191,6 +195,39 @@ struct App {
     /// Posição do Fedora enquanto é arrastado no editor de disposição.
     dragging: Option<Pos2>,
     confirm_quit: bool,
+    /// Windows: quando o ícone foi posto na janela (é reposto de tempos em tempos).
+    #[cfg(windows)]
+    icon_set: Option<std::time::Instant>,
+}
+
+/// Windows: mutex nomeado (e traz a janela aberta para a frente). Linux: trava num arquivo.
+#[cfg(windows)]
+fn first_window() -> bool {
+    crate::winui::first_window()
+}
+
+#[cfg(not(windows))]
+fn first_window() -> bool {
+    use std::os::fd::AsRawFd;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("crab-gui.lock"))
+    else {
+        return true;
+    };
+    // SAFETY: flock num fd aberto; a trava some quando o processo sai.
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    if locked {
+        std::mem::forget(file); // segura a trava até o fim
+    } else {
+        tracing::info!("a janela do Crab já está aberta");
+    }
+    locked
 }
 
 impl App {
@@ -215,6 +252,8 @@ impl App {
             log_filter: String::new(),
             dragging: None,
             confirm_quit: false,
+            #[cfg(windows)]
+            icon_set: None,
         }
     }
 
@@ -233,6 +272,14 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if self
+            .icon_set
+            .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(10))
+            && crate::winui::apply_icon()
+        {
+            self.icon_set = Some(std::time::Instant::now());
+        }
         let (connected, state, log) = {
             let m = self.model.lock().unwrap();
             (m.connected, m.state.clone(), m.log.clone())
@@ -1270,6 +1317,14 @@ pub fn spawn_window() {
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: sem console, só a janela
+        // Quem clicou na bandeja pode pôr janelas na frente; passa esse direito adiante (para a
+        // janela nova, ou para ela trazer a que já está aberta).
+        // SAFETY: sem pré-condições.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+            );
+        }
     }
     if let Err(err) = cmd.spawn() {
         tracing::warn!("não deu para abrir a janela: {err}");

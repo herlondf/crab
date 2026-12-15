@@ -459,6 +459,8 @@ impl Server {
         let mut last_motion = Instant::now() - MOTION_EVERY;
         let mut ping_sent: Option<Instant> = None;
         let mut probe = tokio::time::interval(crate::net::TEST_PING_EVERY);
+        // Fora do teste o ramo fica desligado: sem isso os tiques perdidos viram rajada.
+        probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         self.control.latency.clear();
         let result: Result<()> = async {
             loop {

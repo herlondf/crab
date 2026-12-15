@@ -467,6 +467,8 @@ async fn connect_once(
     let mut pings = 0u32;
     let mut last_slow_warning: Option<Instant> = None;
     let mut probe = tokio::time::interval(crate::net::TEST_PING_EVERY);
+    // Fora do teste o ramo fica desligado: sem isso os tiques perdidos viram rajada.
+    probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let result: Result<()> = async {
         loop {
             tokio::select! {

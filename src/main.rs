@@ -20,6 +20,8 @@ mod server;
 mod service;
 mod tls;
 mod update;
+#[cfg(windows)]
+mod winui;
 
 #[cfg(target_os = "linux")]
 mod linux;
