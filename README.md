@@ -46,7 +46,18 @@ Atualizar é rodar o instalador novo; "Adicionar ou remover programas" desinstal
 regra do firewall e o início automático). Quem preferir o programa solto tem o
 `crab-windows-x86_64.zip`: extraia e rode `crab.exe install`.
 
-**No Linux (cliente: Fedora, Debian...)**: extraia `crab-linux-x86_64.tar.gz` e rode
+**No Linux (cliente: Fedora, Debian...)**: um comando só, no terminal (sem sudo):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/herlondf/crab/main/install.sh | sh
+```
+
+Ele baixa a versão mais nova, confere com o `SHA256SUMS`, instala e liga o serviço, e instala o
+GStreamer do PipeWire (para mostrar a tela no Windows) pelo `apt`, `dnf`, `zypper` ou `pacman`,
+se faltar (só isso pede a senha). `CRAB_VERSION=v0.12.0` escolhe uma versão; `CRAB_SEM_TELA=1`
+pula o GStreamer. Rodar de novo atualiza.
+
+Ou à mão: extraia `crab-linux-x86_64.tar.gz` e rode
 
 ```sh
 ./crab install
