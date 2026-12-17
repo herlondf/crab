@@ -67,6 +67,8 @@ pub struct ClientConfig {
     pub name: Option<String>,
     /// `auto` (procura por mDNS) ou `IP[:porta]`.
     pub server: String,
+    /// Mostrar a tela deste computador no servidor (miniatura e tela cheia).
+    pub share_screen: bool,
 }
 
 impl Default for ClientConfig {
@@ -74,6 +76,7 @@ impl Default for ClientConfig {
         Self {
             name: None,
             server: "auto".into(),
+            share_screen: false,
         }
     }
 }
@@ -242,6 +245,9 @@ pub struct Peer {
     /// Servidor: de que lado da tela do servidor este cliente fica.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side: Option<Side>,
+    /// Servidor: mostrar a tela deste cliente (padrão: sim, se ele compartilhar).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
 }
 
 impl Peers {

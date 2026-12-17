@@ -128,6 +128,23 @@ troca, esquecer, log, sair). No GNOME a bandeja precisa da extensão AppIndicato
 | Copiar e colar | Normal. Texto copiado num lado fica disponível no outro |
 | Copiar arquivos | Copie arquivos ou pastas (Explorer, Dolphin) e aperte `Ctrl+V` no outro computador. Ele pergunta onde salvar e copia. Também dá pelo **Enviar arquivos…** da janela e da bandeja, ou por `crab enviar` |
 
+#### Ver a tela de outro computador
+
+Para um computador longe da vista (um notebook fechado num canto, por exemplo):
+
+1. No Crab **dele**, em Preferências, ligue **Mostrar a tela deste computador no Windows**. O
+   Crab reinicia e o sistema pede, uma vez, para compartilhar a tela junto com o controle.
+2. Ao entrar nele (borda ou `ScrollLock`), a tela dele aparece numa **miniatura** no canto de
+   baixo à direita do Windows, por cima de tudo e sem tirar o foco de nada.
+3. **`Ctrl+Alt+M`** alterna entre miniatura e **tela cheia** (o Crab lembra a escolha por
+   computador). Ao voltar para o Windows, ela some.
+
+No Windows, em **Computadores pareados**, **Ver a tela** desliga isso por computador. A
+miniatura vai a 4 quadros por segundo e a tela cheia a 12, em JPEG, por uma conexão separada
+(o teclado e o mouse não esperam). Precisa do GStreamer com PipeWire no computador mostrado:
+Debian/Ubuntu `sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good`; Fedora
+`sudo dnf install pipewire-gstreamer` (o KDE e o GNOME costumam já ter).
+
 #### Arquivos
 
 - Ao copiar arquivos, vai para o outro lado só a lista de nomes. O conteúdo só atravessa depois

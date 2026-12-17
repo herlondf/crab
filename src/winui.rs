@@ -45,11 +45,14 @@ pub fn force_foreground(hwnd: HWND) {
     }
 }
 
-/// As janelas "Crab" visíveis de um processo (`Some(pid)`) ou de outros (`None`: menos este).
-fn crab_windows(of_pid: Option<u32>) -> Vec<HWND> {
+/// As janelas com este título de um processo (`Some(pid)`) ou de outros (`None`: menos este).
+/// `visible_only`: só as visíveis.
+fn windows_titled(of_pid: Option<u32>, title: &str, visible_only: bool) -> Vec<HWND> {
     struct Search {
         of_pid: Option<u32>,
         me: u32,
+        title: String,
+        visible_only: bool,
         found: Vec<HWND>,
     }
     unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -63,13 +66,13 @@ fn crab_windows(of_pid: Option<u32>) -> Vec<HWND> {
                 Some(p) => pid == p,
                 None => pid != s.me,
             };
-            if mine && IsWindowVisible(hwnd).as_bool() {
-                let mut title = [0u16; 16];
+            if mine && (!s.visible_only || IsWindowVisible(hwnd).as_bool()) {
+                let mut title = [0u16; 64];
                 let n = GetWindowTextW(hwnd, &mut title) as usize;
                 let mut class = [0u16; 32];
                 let c = GetClassNameW(hwnd, &mut class) as usize;
                 // A caixa de pareamento e a dona do seletor de arquivos não contam.
-                if String::from_utf16_lossy(&title[..n]) == "Crab"
+                if String::from_utf16_lossy(&title[..n]) == s.title
                     && String::from_utf16_lossy(&class[..c]) != "Static"
                     && String::from_utf16_lossy(&class[..c]) != "#32770"
                 {
@@ -82,6 +85,8 @@ fn crab_windows(of_pid: Option<u32>) -> Vec<HWND> {
     let mut s = Search {
         of_pid,
         me: std::process::id(),
+        title: title.to_owned(),
+        visible_only,
         found: Vec::new(),
     };
     // SAFETY: o callback só usa `s`, que vive até o fim da chamada.
@@ -108,7 +113,7 @@ pub fn first_window() -> bool {
     if !first {
         // A outra pode estar nascendo ainda: espera um pouco pela janela dela.
         for _ in 0..30 {
-            if let Some(&hwnd) = crab_windows(None).first() {
+            if let Some(&hwnd) = windows_titled(None, "Crab", true).first() {
                 force_foreground(hwnd);
                 break;
             }
@@ -161,7 +166,7 @@ pub fn apply_icon() -> bool {
     }) else {
         return true; // sem ícone não adianta tentar de novo
     };
-    let windows = crab_windows(Some(std::process::id()));
+    let windows = windows_titled(Some(std::process::id()), "Crab", true);
     for &hwnd in &windows {
         // SAFETY: HWND desta janela; os ícones ficam vivos até o processo sair.
         unsafe {
@@ -182,4 +187,84 @@ pub fn apply_icon() -> bool {
         }
     }
     !windows.is_empty()
+}
+
+/// `true` se não há outro processo com este nome de mutex (o primeiro fica com ele).
+pub fn single(name: &str) -> bool {
+    let name = HSTRING::from(format!(
+        "Local\\{name}-{}",
+        crate::ipc::user_sid().unwrap_or_default()
+    ));
+    // SAFETY: cria (ou abre) um mutex nomeado; o handle fica aberto até o processo sair.
+    unsafe {
+        match CreateMutexW(None, true, &name) {
+            Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,
+            Err(_) => true,
+        }
+    }
+}
+
+/// A janela da tela (`crab tela`): sem foco, sem barra de tarefas, sempre por cima. Ela fica
+/// sempre "visível" (escondida = fora da tela): escondida de verdade ela pararia de desenhar.
+/// Tudo aqui roda na thread da própria janela.
+pub mod viewer {
+    use windows::Win32::{
+        Foundation::{HWND, RECT},
+        UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, SM_CXSCREEN,
+            SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowLongPtrW, SetWindowPos,
+            SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST,
+        },
+    };
+
+    pub const TITLE: &str = "Crab: tela";
+
+    /// Põe a janela no retângulo (x, y, largura, altura), ou fora da tela (`None`), sem ativar.
+    pub fn place(hwnd: isize, rect: Option<(i32, i32, i32, i32)>) {
+        let h = HWND(hwnd as *mut _);
+        // SAFETY: HWND desta janela, na thread dela; só estilos e posição.
+        unsafe {
+            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+            let want = (ex & !(WS_EX_APPWINDOW.0 as isize))
+                | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize;
+            if ex != want {
+                SetWindowLongPtrW(h, GWL_EXSTYLE, want);
+            }
+            let (x, y, w, hh) = rect.unwrap_or((-32000, -32000, 320, 180));
+            let _ = SetWindowPos(
+                h,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                hh,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    /// A área útil da tela principal (sem a barra de tarefas) e a tela inteira.
+    pub fn areas() -> ((i32, i32, i32, i32), (i32, i32)) {
+        let mut r = RECT::default();
+        // SAFETY: SPI_GETWORKAREA escreve um RECT.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut r as *mut RECT as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+        };
+        // SAFETY: sem pré-condições.
+        let full = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        let work = if ok {
+            (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        } else {
+            (0, 0, full.0, full.1)
+        };
+        (work, full)
+    }
 }

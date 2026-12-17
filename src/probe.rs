@@ -39,7 +39,7 @@ pub async fn run(args: Args) -> Result<()> {
         portal::forget_token()?;
     }
 
-    let portal = PortalSession::open().await?;
+    let portal = PortalSession::open(false).await?;
     info!(
         devices = ?portal.devices,
         clipboard = portal.clipboard_enabled,

@@ -83,6 +83,8 @@ async fn session(
 
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut closing_rx = closing().subscribe();
+    // A janela da tela pede os quadros com `WatchScreen`.
+    let mut frames: Option<watch::Receiver<Option<crate::screen::FrameEvent>>> = None;
     loop {
         let mut send_state = false;
         tokio::select! {
@@ -93,6 +95,9 @@ async fn session(
                     let _ = closing().send(());
                     tokio::time::sleep(Duration::from_millis(400)).await;
                     backend.handle(Cmd::Quit);
+                }
+                Some(Cmd::WatchScreen) => {
+                    frames = Some(crate::screen::subscribe());
                 }
                 Some(cmd) => {
                     info!(?cmd, "comando da janela");
@@ -110,6 +115,20 @@ async fn session(
                 send_state = true;
             }
             _ = tick.tick() => send_state = true,
+            Some(jpeg) = async {
+                match frames.as_mut() {
+                    Some(rx) => match rx.changed().await {
+                        Ok(()) => rx.borrow_and_update().as_ref().map(|f| f.jpeg.clone()),
+                        Err(_) => std::future::pending().await,
+                    },
+                    None => std::future::pending().await,
+                }
+            } => {
+                if write_frame(&mut wr, &Event::Frame(jpeg.to_vec())).await.is_err() {
+                    break;
+                }
+                send_state = true;
+            }
             line = logs.recv() => {
                 let mut batch = match line {
                     Ok(l) => vec![l],
@@ -172,6 +191,8 @@ mod tests {
                 latency_ms: None,
                 net: None,
                 files: None,
+                share_screen: None,
+                screen: None,
                 elevated: None,
                 update_available: None,
                 update_status: None,
