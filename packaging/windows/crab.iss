@@ -84,7 +84,8 @@ Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: s
 ; Marca que a preparação do sistema foi feita, para a desinstalação desfazê-la.
 Root: HKA; Subkey: "Software\Crab"; ValueType: dword; ValueName: "SystemSetup"; ValueData: 1; Tasks: system; Flags: uninsdeletekey
 ; A tarefa já é a de todas as contas (as versões antigas criavam só para quem instalou).
-Root: HKA; Subkey: "Software\Crab"; ValueType: dword; ValueName: "AllUsersTask"; ValueData: 1; Tasks: system; Check: IsAdminInstallMode
+; 2: a tarefa também deixa contas sem administrador rodá-la (v0.12.1).
+Root: HKA; Subkey: "Software\Crab"; ValueType: dword; ValueName: "AllUsersTask"; ValueData: 2; Tasks: system; Check: IsAdminInstallMode
 ; O PATH do usuário (ou o da máquina, instalando para todos).
 Root: HKA; Subkey: "{code:EnvKey}"; ValueType: expandsz; ValueName: "Path"; \
   ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
@@ -164,7 +165,7 @@ begin
   SetupNeeded := not (ExecOk('{sys}\schtasks.exe', '/query /tn Crab') and
     ExecOk('{sys}\netsh.exe', 'advfirewall firewall show rule name=Crab'));
   if IsAdminInstallMode and not (RegQueryDWordValue(HKEY_LOCAL_MACHINE, 'Software\Crab',
-    'AllUsersTask', V) and (V = 1)) then
+    'AllUsersTask', V) and (V >= 2)) then
     SetupNeeded := True;
   Result := '';
 end;

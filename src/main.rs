@@ -320,6 +320,17 @@ async fn run_client(cfg: &Config) -> Result<()> {
 
 #[cfg(windows)]
 async fn run_server(cfg: Config, _args: ServerArgs) -> Result<()> {
+    // Já há um Crab nesta conta (tarefa de novo, clique duplo em "Iniciar"): este sai em vez de
+    // ficar disputando a porta.
+    if tokio::task::spawn_blocking(ipc::service_present).await? {
+        tracing::info!("o Crab já está rodando nesta conta; esta cópia sai");
+        return Ok(());
+    }
+    // Cópias antigas travadas (de versões com o canal quebrado) saem antes de esta subir.
+    server::admin::kill_stale_servers();
+    if server::admin::is_elevated() {
+        std::thread::spawn(server::admin::remove_firewall_blocks);
+    }
     let (platform, events) = server::windows::start(&cfg.server)?;
     let control = server::Control::new(&cfg.server);
     server::tray::spawn(control.clone())?;
