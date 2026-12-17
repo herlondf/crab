@@ -95,6 +95,9 @@ enum Command {
         /// Cria a tarefa desligada (sem "Iniciar com o Windows").
         #[arg(long)]
         disabled: bool,
+        /// Para todas as contas do Windows (instalação "para todos os usuários").
+        #[arg(long)]
+        all_users: bool,
     },
     /// Sobe o Crab em segundo plano, se não estiver rodando (sem abrir a janela).
     #[command(hide = true)]
@@ -169,7 +172,7 @@ fn init_log(background: bool) -> Result<()> {
         .with_writer(logbuf::MakeWriter);
     let registry = tracing_subscriber::registry().with(filter).with(memory);
     if background {
-        let path = config::data_dir()?.join("crab.log");
+        let path = config::log_dir()?.join("crab.log");
         // Mantém só o log da última execução e da anterior.
         let _ = std::fs::rename(&path, path.with_extension("log.old"));
         let file = std::fs::File::create(&path)?;
@@ -267,13 +270,18 @@ async fn run(command: Command) -> Result<()> {
             user,
             exe,
             disabled,
+            all_users,
         } => {
             let exe = match exe {
                 Some(e) => e,
                 None => std::env::current_exe()?,
             };
             if action == "install" {
-                let user = user.unwrap_or_else(server::admin::current_user);
+                let user = if all_users {
+                    server::admin::ALL_USERS.to_owned()
+                } else {
+                    user.unwrap_or_else(server::admin::current_user)
+                };
                 server::admin::install(&user, &exe)?;
                 if disabled {
                     server::admin::set_task_enabled(false)?;
@@ -332,6 +340,9 @@ fn info(cfg: &Config) -> Result<()> {
         }
     );
     println!("Dados:        {}", config::data_dir()?.display());
+    if config::machine_wide() {
+        println!("              (comum a todos os usuários do Windows)");
+    }
 
     let id = tls::Identity::load_or_create(&config::data_dir()?)?;
     println!("Certificado:  {}", id.fingerprint());

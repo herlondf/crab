@@ -205,50 +205,134 @@ pub async fn serve(
     control: Arc<Control>,
 ) -> Result<()> {
     let iface = netif::choose(&cfg.bind)?;
-    let listener = TcpListener::bind((iface.ip, cfg.port))
-        .await
-        .with_context(|| format!("não deu para escutar em {}:{}", iface.ip, cfg.port))?;
     let identity = Identity::load_or_create(&config::data_dir()?)?;
     let name = cfg.name.clone().unwrap_or_else(config::hostname);
     let fingerprint = identity.fingerprint();
 
-    info!(
-        "servidor \"{name}\" em {}:{} (placa {}), certificado {}",
-        iface.ip,
-        cfg.port,
-        iface.name,
-        tls::short(&fingerprint)
-    );
-    let _announce = discovery::announce(&name, iface.ip, cfg.port, &fingerprint)
-        .inspect_err(|err| warn!(%err, "sem mDNS; o cliente vai precisar do IP no config.toml"))
-        .ok();
-
     *control.addr.lock().unwrap() = format!("{}:{}", iface.ip, cfg.port);
     *control.interface.lock().unwrap() = iface.name.clone();
     *control.name.lock().unwrap() = name.clone();
-    control.idle();
 
     let acceptor = tokio_rustls::TlsAcceptor::from(identity.server_config()?);
     let server = Arc::new(Server {
         platform,
-        control,
+        control: control.clone(),
         events: tokio::sync::Mutex::new(events),
         identity,
-        name,
+        name: name.clone(),
         pairing: tokio::sync::Mutex::new(()),
         session: AtomicU64::new(0),
     });
 
+    // Com mais de uma conta do Windows aberta (troca rápida de usuário), só o Crab da conta que
+    // está na tela atende o Fedora; o das outras solta a porta e espera a vez.
+    let mut waiting_logged = false;
+    let mut bind_failures = 0u32;
     loop {
-        let (tcp, peer) = listener.accept().await?;
-        let server = server.clone();
-        let acceptor = acceptor.clone();
-        tokio::spawn(async move {
-            if let Err(err) = server.handle(tcp, acceptor).await {
-                warn!(%peer, "conexão encerrada: {err:#}");
+        if !session_active() {
+            if !waiting_logged {
+                info!("outra conta do Windows está na tela; o Crab desta espera a vez");
+                waiting_logged = true;
             }
-        });
+            control.status.send_replace(Status::Paused);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        waiting_logged = false;
+        // A conta que saiu da tela pode demorar um instante para soltar a porta.
+        let listener = match TcpListener::bind((iface.ip, cfg.port)).await {
+            Ok(l) => l,
+            Err(err) => {
+                if session_active() && !other_sessions_possible() {
+                    return Err(err).with_context(|| {
+                        format!("não deu para escutar em {}:{}", iface.ip, cfg.port)
+                    });
+                }
+                bind_failures += 1;
+                if bind_failures == 10 {
+                    warn!(
+                        "não deu para escutar em {}:{} ({err}); o Crab de outra conta do Windows ainda está com a porta? Tentando de novo",
+                        iface.ip, cfg.port
+                    );
+                } else {
+                    debug!(%err, "porta ainda ocupada; tentando de novo");
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        bind_failures = 0;
+        info!(
+            "servidor \"{name}\" em {}:{} (placa {}), certificado {}",
+            iface.ip,
+            cfg.port,
+            iface.name,
+            tls::short(&fingerprint)
+        );
+        let announce = discovery::announce(&name, iface.ip, cfg.port, &fingerprint)
+            .inspect_err(|err| warn!(%err, "sem mDNS; o cliente vai precisar do IP no config.toml"))
+            .ok();
+        control.idle();
+
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (tcp, peer) = accepted?;
+                    let server = server.clone();
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = server.handle(tcp, acceptor).await {
+                            warn!(%peer, "conexão encerrada: {err:#}");
+                        }
+                    });
+                }
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if !session_active() {
+                        break;
+                    }
+                }
+            }
+        }
+        // Esta conta saiu da tela: larga a porta e o Fedora (que reconecta na conta nova).
+        info!("esta conta do Windows saiu da tela; o Crab dela solta o Fedora");
+        drop(listener);
+        drop(announce);
+        if let Some(current) = control.current.lock().unwrap().take() {
+            let _ = current.cancel.send(());
+        }
     }
+}
+
+/// A conta deste processo é a que está na tela (console)?
+#[cfg(windows)]
+fn session_active() -> bool {
+    use ::windows::Win32::System::{
+        RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
+        Threading::GetCurrentProcessId,
+    };
+    // SAFETY: consultas simples sobre este processo e a sessão do console.
+    unsafe {
+        let mut mine = 0u32;
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut mine).is_err() {
+            return true;
+        }
+        let console = WTSGetActiveConsoleSessionId();
+        // 0xFFFFFFFF: trocando de sessão agora; por acesso remoto também conta como ativa.
+        console == u32::MAX
+            || console == mine
+            || std::env::var_os("SESSIONNAME")
+                .is_some_and(|n| n.to_string_lossy().starts_with("RDP"))
+    }
+}
+
+#[cfg(not(windows))]
+fn session_active() -> bool {
+    true
+}
+
+/// A porta pode estar com o Crab de outra conta (só no Windows).
+fn other_sessions_possible() -> bool {
+    cfg!(windows)
 }
 
 impl Server {
