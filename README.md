@@ -125,6 +125,7 @@ troca, esquecer, log, sair). No GNOME a bandeja precisa da extensão AppIndicato
 | Ir para outro computador | Cursor pela borda do lado dele ou `ScrollLock` |
 | Voltar | Cursor pela borda oposta no outro computador, ou `ScrollLock` |
 | Vários computadores | Cada um fica num lado do Windows (direita, esquerda, em cima, embaixo): arraste-os em **Disposição das telas**. O `ScrollLock` passa por todos, na ordem em que conectaram, e volta ao Windows |
+| Monitor mais baixo (ou deslocado) | Em **Disposição das telas**, arraste o computador ao longo da borda e puxe as pontas dele: o cursor só passa no trecho da borda onde ele encosta (ex.: só a metade de baixo). Dois computadores podem dividir o mesmo lado, um em cada trecho |
 | Copiar e colar | Normal. Texto copiado num lado fica disponível no outro |
 | Copiar arquivos | Copie arquivos ou pastas (Explorer, Dolphin) e aperte `Ctrl+V` no outro computador. Ele pergunta onde salvar e copia. Também dá pelo **Enviar arquivos…** da janela e da bandeja, ou por `crab enviar` |
 
@@ -226,8 +227,8 @@ save_dir = "C:\\Users\\voce\\Downloads" # pasta fixa para os recebidos (sem ela,
 - O cliente foi testado no KDE Plasma 6.8. O GNOME tem os mesmos portais (RemoteDesktop com
   `ConnectToEIS` e Clipboard; GNOME 46 ou mais novo, como no Debian 13), mas ainda não foi
   testado. A bandeja no GNOME precisa da extensão AppIndicator.
-- Até quatro computadores além do Windows, um em cada lado. Um computador encostado em outro
-  (o Debian à direita do Fedora) ainda não dá.
+- Os computadores encostam no Windows (em qualquer trecho de qualquer lado). Um computador
+  encostado em outro (o Debian à direita do Fedora) ainda não dá.
 - No Wayland, o texto que o Crab põe no clipboard some se o cliente fechar (o dono do clipboard
   é o processo). Como serviço, ele fica rodando.
 

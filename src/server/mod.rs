@@ -63,11 +63,11 @@ const MOTION_EVERY: Duration = Duration::from_millis(4);
 /// juntam) em vez de fazer fila no kernel.
 const SEND_BUFFER: usize = 32 * 1024;
 
-pub use focus::{ALL, ClientId};
+pub use focus::{ALL, ClientId, Place};
 
 pub trait Platform: Send + Sync + 'static {
     /// Um cliente começou a sessão (`Some`, com a tela e o lado dele) ou saiu (`None`).
-    fn set_client(&self, id: ClientId, client: Option<(Rect, Side)>);
+    fn set_client(&self, id: ClientId, client: Option<(Rect, Place)>);
     /// Texto do clipboard que veio do cliente.
     fn set_clipboard(&self, text: String);
     /// Pergunta ao usuário se aceita o pareamento. Pode bloquear.
@@ -99,7 +99,7 @@ struct Current {
     name: String,
     fingerprint: String,
     screen: Rect,
-    side: Side,
+    place: Place,
     /// Tempo de ida e volta até este cliente.
     latency: Arc<proto::Latency>,
     cancel: oneshot::Sender<()>,
@@ -125,41 +125,45 @@ impl Control {
     }
 
     /// O primeiro cliente (o conectado há mais tempo, senão o primeiro pareado).
-    fn first_client(&self) -> Option<(String, Side)> {
+    fn first_client(&self) -> Option<(String, Place)> {
         if let Some(c) = self.clients.lock().unwrap().values().next() {
-            return Some((c.fingerprint.clone(), c.side));
+            return Some((c.fingerprint.clone(), c.place));
         }
         let peers = Peers::load().ok()?;
         let p = peers.clients.first()?;
-        Some((p.fingerprint.clone(), p.side.unwrap_or(self.default_side)))
+        Some((
+            p.fingerprint.clone(),
+            stored_place(p).unwrap_or(Place::new(self.default_side)),
+        ))
     }
 
     /// Lado do primeiro cliente (a bandeja mostra só esse).
     pub fn side(&self) -> Side {
-        self.first_client().map_or(self.default_side, |(_, s)| s)
+        self.first_client()
+            .map_or(self.default_side, |(_, p)| p.side)
     }
 
-    /// O lado de um cliente: o guardado no pareamento ou o primeiro livre (e guarda).
-    fn side_for(&self, fingerprint: &str) -> Side {
+    /// Onde um cliente encosta: o guardado no pareamento ou o primeiro lado livre (e guarda).
+    fn place_for(&self, fingerprint: &str) -> Place {
         let mut peers = Peers::load().unwrap_or_default();
-        if let Some(side) = peers.client(fingerprint).and_then(|p| p.side) {
-            return side;
+        if let Some(place) = peers.client(fingerprint).and_then(stored_place) {
+            return place;
         }
-        let used: Vec<Side> = self
+        let used: Vec<Place> = self
             .clients
             .lock()
             .unwrap()
             .values()
-            .map(|c| c.side)
+            .map(|c| c.place)
             .chain(
                 peers
                     .clients
                     .iter()
                     .filter(|p| p.fingerprint != fingerprint)
-                    .filter_map(|p| p.side),
+                    .filter_map(stored_place),
             )
             .collect();
-        let side = [
+        let place = [
             self.default_side,
             Side::Right,
             Side::Left,
@@ -167,17 +171,18 @@ impl Control {
             Side::Bottom,
         ]
         .into_iter()
-        .find(|s| !used.contains(s))
-        .unwrap_or(self.default_side);
+        .map(Place::new)
+        .find(|p| !used.iter().any(|u| overlaps(u, p)))
+        .unwrap_or(Place::new(self.default_side));
         if let Some(p) = peers
             .clients
             .iter_mut()
             .find(|p| p.fingerprint == fingerprint)
         {
-            p.side = Some(side);
+            store_place(p, place);
             let _ = peers.save();
         }
-        side
+        place
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -185,45 +190,49 @@ impl Control {
         self.switch_key.lock().unwrap().clone()
     }
 
-    /// Muda o lado do primeiro cliente (bandeja e janela antiga).
+    /// Muda o lado do primeiro cliente (bandeja e janela antiga): a borda toda.
     pub fn set_side(&self, side: Side) {
         if let Some((fp, _)) = self.first_client() {
-            self.set_peer_side(&fp, side);
+            self.set_peer_place(&fp, Place::new(side));
         }
     }
 
-    /// Muda o lado de um cliente na hora e grava no pareamento dele. Se outro cliente estava
-    /// nesse lado, os dois trocam de lugar.
-    pub fn set_peer_side(&self, fingerprint: &str, side: Side) {
+    /// Muda onde um cliente encosta, na hora, e grava no pareamento dele. Quem estava no
+    /// mesmo trecho vai para o lugar antigo dele (os dois trocam).
+    pub fn set_peer_place(&self, fingerprint: &str, place: Place) {
+        let place = place.normalized();
         let Ok(mut peers) = Peers::load() else { return };
         let old = peers
             .client(fingerprint)
-            .and_then(|p| p.side)
-            .unwrap_or(self.default_side);
-        let mut changes = vec![(fingerprint.to_owned(), side)];
+            .and_then(stored_place)
+            .unwrap_or(Place::new(self.default_side));
+        let mut changes = vec![(fingerprint.to_owned(), place)];
         for p in &peers.clients {
-            if p.fingerprint != fingerprint && p.side == Some(side) {
+            if p.fingerprint != fingerprint
+                && let Some(other) = stored_place(p)
+                && overlaps(&other, &place)
+            {
                 changes.push((p.fingerprint.clone(), old));
             }
         }
-        for (fp, s) in &changes {
+        for (fp, pl) in &changes {
             if let Some(p) = peers.clients.iter_mut().find(|p| &p.fingerprint == fp) {
-                p.side = Some(*s);
+                store_place(p, *pl);
             }
         }
         if let Err(err) = peers.save() {
-            warn!("não deu para gravar o lado: {err:#}");
+            warn!("não deu para gravar a disposição: {err:#}");
             return;
         }
         let mut clients = self.clients.lock().unwrap();
-        for (fp, s) in changes {
+        for (fp, pl) in changes {
             for (&id, c) in clients.iter_mut().filter(|(_, c)| c.fingerprint == fp) {
-                c.side = s;
+                c.place = pl;
                 #[cfg(windows)]
-                windows::set_side(id, s);
+                windows::set_place(id, pl);
                 #[cfg(not(windows))]
                 let _ = id;
-                info!(name = %c.name, side = ?s, "lado do cliente mudado");
+                info!(name = %c.name, side = ?pl.side, start = pl.start, end = pl.end, "disposição mudada");
             }
         }
     }
@@ -557,8 +566,19 @@ impl Server {
                 }
             }
         }
-        let side = self.control.side_for(&fingerprint);
-        info!(%name, %peer_addr, ?screen, ?side, "cliente conectado");
+        let place = self.control.place_for(&fingerprint);
+        info!(%name, %peer_addr, ?screen, side = ?place.side, "cliente conectado");
+        // A tela dele fica guardada, para a disposição mostrar o tamanho certo desconectado.
+        if let Ok(mut peers) = Peers::load()
+            && let Some(p) = peers
+                .clients
+                .iter_mut()
+                .find(|p| p.fingerprint == fingerprint)
+            && p.screen != Some(screen)
+        {
+            p.screen = Some(screen);
+            let _ = peers.save();
+        }
         let latency = Arc::new(proto::Latency::default());
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (out_tx, out_rx) = mpsc::unbounded_channel();
@@ -569,7 +589,7 @@ impl Server {
                 name: name.clone(),
                 fingerprint,
                 screen,
-                side,
+                place,
                 latency: latency.clone(),
                 cancel: cancel_tx,
             },
@@ -582,7 +602,7 @@ impl Server {
                 &name,
                 rd,
                 wr,
-                (screen, side),
+                (screen, place),
                 cancel_rx,
                 out_rx,
                 latency,
@@ -665,6 +685,9 @@ impl Server {
             }),
             side: None,
             stream: None,
+            start: None,
+            end: None,
+            screen: None,
         });
         peers.save()?;
         info!(%name, "pareado");
@@ -678,7 +701,7 @@ impl Server {
         peer: &str,
         mut rd: R,
         mut wr: W,
-        place: (Rect, Side),
+        place: (Rect, Place),
         mut cancel: oneshot::Receiver<()>,
         mut events: mpsc::UnboundedReceiver<Msg>,
         latency: Arc<proto::Latency>,
@@ -830,16 +853,19 @@ impl crate::service::Backend for Control {
     fn state(&self) -> ipc::State {
         let clients = self.clients.lock().unwrap();
         let default_side = self.default_side;
-        let peers: Vec<ipc::PeerInfo> = Peers::load()
+        let mut peers: Vec<ipc::PeerInfo> = Peers::load()
             .map(|p| p.clients)
             .unwrap_or_default()
             .into_iter()
             .map(|p| {
                 let live = clients.values().find(|c| c.fingerprint == p.fingerprint);
+                let place = live.map(|c| c.place).or_else(|| stored_place(&p));
                 ipc::PeerInfo {
                     connected: live.is_some(),
-                    side: Some(live.map_or(p.side.unwrap_or(default_side), |c| c.side)),
-                    screen: live.map(|c| c.screen),
+                    side: place.map(|pl| pl.side),
+                    start: place.map_or(0.0, |pl| pl.start),
+                    end: place.map_or(1.0, |pl| pl.end),
+                    screen: live.map(|c| c.screen).or(p.screen),
                     latency_ms: live.and_then(|c| c.latency.ms()),
                     stream: p.stream.unwrap_or(true),
                     name: p.name,
@@ -847,28 +873,36 @@ impl crate::service::Backend for Control {
                 }
             })
             .collect();
-        // Pareados sem lado guardado (nunca conectaram nesta versão): o primeiro lado livre,
-        // para não aparecerem um em cima do outro.
-        let mut peers = peers;
-        let mut used: Vec<Side> = Vec::new();
-        // Os conectados primeiro: o lado deles é o que vale de verdade.
+        // Pareados sem lugar guardado (nunca conectaram nesta versão): o primeiro lado livre,
+        // para não aparecerem um em cima do outro. Os conectados primeiro.
         peers.sort_by_key(|p| !p.connected);
+        let mut used: Vec<Place> = Vec::new();
         for p in &mut peers {
-            let side = p.side.filter(|s| !used.contains(s)).or_else(|| {
-                [
-                    default_side,
-                    Side::Right,
-                    Side::Left,
-                    Side::Top,
-                    Side::Bottom,
-                ]
-                .into_iter()
-                .find(|s| !used.contains(s))
+            let mine = p.side.map(|side| Place {
+                side,
+                start: p.start,
+                end: p.end,
             });
-            if let Some(side) = side {
-                used.push(side);
+            let place = mine
+                .filter(|m| !used.iter().any(|u| overlaps(u, m)))
+                .or_else(|| {
+                    [
+                        default_side,
+                        Side::Right,
+                        Side::Left,
+                        Side::Top,
+                        Side::Bottom,
+                    ]
+                    .into_iter()
+                    .map(Place::new)
+                    .find(|c| !used.iter().any(|u| overlaps(u, c)))
+                });
+            if let Some(pl) = place {
+                used.push(pl);
+                p.side = Some(pl.side);
+                p.start = pl.start;
+                p.end = pl.end;
             }
-            p.side = side;
         }
         let first = clients.values().next();
         ipc::State {
@@ -880,7 +914,7 @@ impl crate::service::Backend for Control {
             interface: self.interface.lock().unwrap().clone(),
             local_screen: local_screen(),
             peer_screen: first.map(|c| c.screen),
-            side: first.map_or_else(|| self.side(), |c| c.side),
+            side: first.map_or_else(|| self.side(), |c| c.place.side),
             switch_key: self.switch_key(),
             peers,
             paused: false,
@@ -949,7 +983,10 @@ impl crate::service::Backend for Control {
             | Cmd::CancelTransfer
             | Cmd::SetSaveDir(_)
             | Cmd::ChooseSaveDir => {}
-            Cmd::SetPeerSide(fp, side) => self.set_peer_side(&fp, side),
+            Cmd::SetPeerSide(fp, side) => self.set_peer_place(&fp, Place::new(side)),
+            Cmd::SetPeerPlace(fp, side, start, end) => {
+                self.set_peer_place(&fp, Place { side, start, end })
+            }
             Cmd::SetPeerStream(fp, on) => {
                 let result = Peers::load().and_then(|mut peers| {
                     if let Some(p) = peers.clients.iter_mut().find(|p| p.fingerprint == fp) {
@@ -1004,4 +1041,29 @@ fn drain(events: &mut mpsc::UnboundedReceiver<Msg>, batch: &mut Vec<Msg>) {
     {
         batch.push(m);
     }
+}
+
+/// O lugar guardado no pareamento (sem lado: nunca foi posto).
+fn stored_place(p: &Peer) -> Option<Place> {
+    Some(
+        Place {
+            side: p.side?,
+            start: p.start.unwrap_or(0.0),
+            end: p.end.unwrap_or(1.0),
+        }
+        .normalized(),
+    )
+}
+
+fn store_place(p: &mut Peer, place: Place) {
+    p.side = Some(place.side);
+    // A borda toda é o padrão: não precisa ir para o arquivo.
+    let full = place.start <= 0.0 && place.end >= 1.0;
+    p.start = (!full).then_some(place.start);
+    p.end = (!full).then_some(place.end);
+}
+
+/// Dois trechos no mesmo lado que se cruzam.
+fn overlaps(a: &Place, b: &Place) -> bool {
+    a.side == b.side && a.start < b.end && b.start < a.end
 }

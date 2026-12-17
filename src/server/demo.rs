@@ -13,9 +13,8 @@ use std::{
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use super::{ClientId, Platform};
+use super::{ClientId, Place, Platform};
 use crate::{
-    config::Side,
     keymap::ev::*,
     proto::{Msg, Rect},
 };
@@ -45,7 +44,7 @@ impl Demo {
 }
 
 impl Platform for Demo {
-    fn set_client(&self, id: ClientId, client: Option<(Rect, Side)>) {
+    fn set_client(&self, id: ClientId, client: Option<(Rect, Place)>) {
         let mut scripts = self.scripts.lock().unwrap();
         if let Some(old) = scripts.remove(&id) {
             old.abort();
