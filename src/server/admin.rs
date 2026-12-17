@@ -119,6 +119,10 @@ pub fn task_enabled() -> bool {
     out.status.success() && !text.contains("desabilit") && !text.contains("disabled")
 }
 
+/// Grupo "Usuários" (todas as contas): a tarefa de quem instalou para todos sobe o Crab em
+/// qualquer conta que entrar (elevado nas contas de administrador).
+pub const ALL_USERS: &str = "S-1-5-32-545";
+
 fn task_xml(user: &str, exe: &Path) -> String {
     let esc = |s: &str| {
         s.replace('&', "&amp;")
@@ -126,8 +130,22 @@ fn task_xml(user: &str, exe: &Path) -> String {
             .replace('>', "&gt;")
             .replace('"', "&quot;")
     };
+    let all = user == ALL_USERS;
     let user = esc(user);
     let exe = esc(&exe.display().to_string());
+    let (trigger_user, principal) = if all {
+        (
+            String::new(),
+            format!("<GroupId>{user}</GroupId>\n      <RunLevel>HighestAvailable</RunLevel>"),
+        )
+    } else {
+        (
+            format!("\n      <UserId>{user}</UserId>"),
+            format!(
+                "<UserId>{user}</UserId>\n      <LogonType>InteractiveToken</LogonType>\n      <RunLevel>HighestAvailable</RunLevel>"
+            ),
+        )
+    };
     // conhost --headless: o programa de console roda sem janela. Bateria: num notebook a tarefa
     // padrão não sobe (ou para) fora da tomada; aqui não.
     format!(
@@ -138,19 +156,16 @@ fn task_xml(user: &str, exe: &Path) -> String {
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
-      <Enabled>true</Enabled>
-      <UserId>{user}</UserId>
+      <Enabled>true</Enabled>{trigger_user}
     </LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>{user}</UserId>
-      <LogonType>InteractiveToken</LogonType>
-      <RunLevel>HighestAvailable</RunLevel>
+      {principal}
     </Principal>
   </Principals>
   <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
@@ -252,7 +267,10 @@ pub fn uninstall(exe: &Path) -> Result<()> {
 /// Roda `crab setup-admin install` pedindo elevação (UAC) e espera. `Ok(false)` se o usuário
 /// recusou.
 pub fn elevate_setup(exe: &Path) -> Result<bool> {
-    let params = format!("setup-admin install --exe \"{}\"", exe.display());
+    let mut params = format!("setup-admin install --exe \"{}\"", exe.display());
+    if crate::config::machine_wide() {
+        params.push_str(" --all-users");
+    }
     let verb = HSTRING::from("runas");
     let file = HSTRING::from(exe.as_os_str());
     let params = HSTRING::from(params);
@@ -304,5 +322,15 @@ mod tests {
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(xml.contains(r#"--headless "C:\Crab\crab.exe" server --background"#));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn xml_para_todos_os_usuarios_usa_o_grupo() {
+        let xml = super::task_xml(super::ALL_USERS, std::path::Path::new(r"C:\Crab\crab.exe"));
+        assert!(xml.contains("<GroupId>S-1-5-32-545</GroupId>"));
+        assert!(!xml.contains("<UserId>"));
+        assert!(!xml.contains("<LogonType>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
     }
 }

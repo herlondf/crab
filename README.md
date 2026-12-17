@@ -34,6 +34,13 @@ Baixe da [página de releases](https://github.com/herlondf/crab/releases) (ou
   como administrador em foco (ex.: Delphi) o Windows esconde o teclado e o mouse do Crab;
 - abre o Crab no fim.
 
+**Para todos os usuários** (a primeira tela do instalador oferece; pede administrador): o Crab
+vai para `C:\Program Files\Crab` e a configuração, o certificado e os pareamentos ficam em
+`C:\ProgramData\Crab`, **os mesmos em qualquer conta do Windows**. Parear uma vez vale para
+todas, e o Crab sobe sozinho em qualquer conta que entrar. Com mais de uma conta aberta (troca
+rápida de usuário), só o Crab da conta que está na tela atende o Fedora; o Fedora reconecta
+sozinho na troca. Quem já usava "só para mim" e reinstala para todos leva o pareamento junto.
+
 O instalador não é assinado: o SmartScreen pede "Mais informações → Executar assim mesmo".
 Atualizar é rodar o instalador novo; "Adicionar ou remover programas" desinstala (e tira a
 regra do firewall e o início automático). Quem preferir o programa solto tem o
@@ -155,7 +162,8 @@ Arrastando algo (botão do mouse apertado), o cursor não troca de máquina.
 
 ### Configuração
 
-Opcional. Windows: `%APPDATA%\crab\config.toml`. Fedora: `~/.config/crab/config.toml`.
+Opcional. Windows: `%APPDATA%\crab\config.toml` (instalado para todos os usuários:
+`C:\ProgramData\Crab\config.toml`). Fedora: `~/.config/crab/config.toml`.
 
 ```toml
 [server]

@@ -122,20 +122,100 @@ pub fn update(change: impl FnOnce(&mut Config)) {
     }
 }
 
-pub fn config_path() -> Result<PathBuf> {
+/// Windows instalado "para todos os usuários": a pasta comum (`%ProgramData%\Crab`, criada pelo
+/// instalador com escrita para todos). Com ela, configuração, certificado e pareamentos são os
+/// mesmos em qualquer conta do Windows: o Fedora vê sempre o mesmo servidor.
+pub fn shared_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let dir = PathBuf::from(std::env::var_os("ProgramData")?).join("Crab");
+        dir.is_dir().then_some(dir)
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// Instalado para todos os usuários (ver [`shared_dir`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn machine_wide() -> bool {
+    shared_dir().is_some()
+}
+
+fn user_config_path() -> Result<PathBuf> {
     Ok(dirs::config_dir()
         .context("pasta de configuração desconhecida")?
         .join("crab")
         .join("config.toml"))
 }
 
-/// Pasta dos dados do Crab (certificado, pares), criada se faltar.
-pub fn data_dir() -> Result<PathBuf> {
+pub fn config_path() -> Result<PathBuf> {
+    match shared_dir() {
+        Some(dir) => {
+            migrate_to_shared(&dir);
+            Ok(dir.join("config.toml"))
+        }
+        None => user_config_path(),
+    }
+}
+
+/// Pasta só desta conta (o log fica sempre aqui), criada se faltar.
+pub fn log_dir() -> Result<PathBuf> {
     let dir = dirs::data_local_dir()
         .context("pasta de dados desconhecida")?
         .join("crab");
     std::fs::create_dir_all(&dir).with_context(|| format!("{}", dir.display()))?;
     Ok(dir)
+}
+
+/// Pasta dos dados do Crab (certificado, pares), criada se faltar.
+pub fn data_dir() -> Result<PathBuf> {
+    match shared_dir() {
+        Some(dir) => {
+            migrate_to_shared(&dir);
+            Ok(dir)
+        }
+        None => log_dir(),
+    }
+}
+
+/// Arquivos que passam da conta para a pasta comum.
+const SHARED_FILES: [&str; 4] = [
+    "identity.crt.der",
+    "identity.key.der",
+    "peers.toml",
+    "rede-original.toml",
+];
+
+/// Na primeira vez na pasta comum, leva o certificado, os pareamentos e a configuração desta
+/// conta (quem já estava pareado continua pareado). Nada é sobrescrito.
+fn migrate_to_shared(shared: &std::path::Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if shared.join("identity.crt.der").exists() {
+            return;
+        }
+        let Ok(old) = log_dir() else { return };
+        let mut moved = Vec::new();
+        for name in SHARED_FILES {
+            let (from, to) = (old.join(name), shared.join(name));
+            if from.exists() && !to.exists() && std::fs::copy(&from, &to).is_ok() {
+                moved.push(name);
+            }
+        }
+        if let Ok(cfg) = user_config_path() {
+            let to = shared.join("config.toml");
+            if cfg.exists() && !to.exists() && std::fs::copy(&cfg, &to).is_ok() {
+                moved.push("config.toml");
+            }
+        }
+        if !moved.is_empty() {
+            tracing::info!(
+                ?moved,
+                dir = %shared.display(),
+                "pareamento e configuração desta conta agora valem para todos os usuários"
+            );
+        }
+    });
 }
 
 pub fn hostname() -> String {

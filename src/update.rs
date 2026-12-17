@@ -302,9 +302,13 @@ fn install(setup: &Path) -> Result<()> {
                 "/VERYSILENT",
                 "/SUPPRESSMSGBOXES",
                 "/NORESTART",
-                // O servidor elevado roda o instalador elevado: sem isso ele poderia instalar
-                // "para todos os usuários".
-                "/CURRENTUSER",
+                // O servidor elevado roda o instalador elevado: sem dizer o modo ele poderia
+                // trocar "só para mim" por "para todos os usuários" (ou o contrário).
+                if crate::config::machine_wide() {
+                    "/ALLUSERS"
+                } else {
+                    "/CURRENTUSER"
+                },
                 "/RELAUNCH=1",
             ])
             .creation_flags(flags)

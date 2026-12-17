@@ -3,6 +3,8 @@
 ;   iscc /DAppVersion=0.4.0 packaging\windows\crab.iss
 ;
 ; Instala por usuário, sem administrador (a primeira tela oferece "para todos os usuários").
+; Para todos os usuários: configuração, certificado e pareamentos ficam em %ProgramData%\Crab
+; (os mesmos em qualquer conta) e a tarefa de início sobe o Crab em toda conta que entrar.
 ; Deixa o Crab pronto: atalho no menu Iniciar, início com o Windows, regra no firewall (o único
 ; passo que pede administrador) e, no fim, abre o Crab para parear com o Fedora.
 
@@ -60,6 +62,10 @@ Name: "system"; Description: "Preparar o Windows para o Crab: firewall e privil�
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "addtopath"; Description: "Pôr o comando crab no PATH"; GroupDescription: "Linha de comando:"; Flags: unchecked
 
+[Dirs]
+; A pasta comum, com escrita para todas as contas (qualquer uma pode mudar a configuração).
+Name: "{commonappdata}\Crab"; Permissions: users-modify; Check: IsAdminInstallMode
+
 [Files]
 Source: "{#SourceDir}\crab.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\crab.ico"; DestDir: "{app}"; Flags: ignoreversion
@@ -73,10 +79,12 @@ Name: "{autodesktop}\Crab"; Filename: "{sys}\conhost.exe"; Parameters: "--headle
 [Registry]
 ; Sem a preparação do sistema, o início é pela chave Run (sem privilégios). Com ela, quem sobe o
 ; Crab é a tarefa agendada elevada que o `crab setup-admin` cria.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Crab"; \
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Crab"; \
   ValueData: """{sys}\conhost.exe"" --headless ""{app}\crab.exe"" server --background"; Tasks: autostart and not system; Flags: uninsdeletevalue
 ; Marca que a preparação do sistema foi feita, para a desinstalação desfazê-la.
-Root: HKCU; Subkey: "Software\Crab"; ValueType: dword; ValueName: "SystemSetup"; ValueData: 1; Tasks: system; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Crab"; ValueType: dword; ValueName: "SystemSetup"; ValueData: 1; Tasks: system; Flags: uninsdeletekey
+; A tarefa já é a de todas as contas (as versões antigas criavam só para quem instalou).
+Root: HKA; Subkey: "Software\Crab"; ValueType: dword; ValueName: "AllUsersTask"; ValueData: 1; Tasks: system; Check: IsAdminInstallMode
 ; O PATH do usuário (ou o da máquina, instalando para todos).
 Root: HKA; Subkey: "{code:EnvKey}"; ValueType: expandsz; ValueName: "Path"; \
   ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
@@ -85,7 +93,7 @@ Root: HKA; Subkey: "{code:EnvKey}"; ValueType: expandsz; ValueName: "Path"; \
 ; Um UAC só: tarefa de início elevado (o Crab vê o teclado mesmo com programas abertos como
 ; administrador) e firewall (apaga também os bloqueios que o Windows cria sozinho).
 Filename: "{app}\crab.exe"; \
-  Parameters: "setup-admin install --exe ""{app}\crab.exe"" {code:DisabledFlag}"; \
+  Parameters: "setup-admin install --exe ""{app}\crab.exe"" {code:DisabledFlag} {code:AllUsersFlag}"; \
   Verb: "runas"; Flags: shellexec runhidden waituntilterminated; Tasks: system; \
   Check: NeedsSystemSetup; StatusMsg: "Preparando o Windows para o Crab..."
 Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open"; \
@@ -95,6 +103,11 @@ Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open";
 Filename: "{app}\crab.exe"; Parameters: "start"; Flags: nowait runhidden; Check: WizardSilent and not Relaunch
 Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open"; \
   Flags: nowait runhidden; Check: Relaunch
+
+[UninstallDelete]
+; Para todos os usuários: a configuração comum sai junto (sem ela, uma instalação "só para mim"
+; depois não acharia a pasta comum velha).
+Type: filesandordirs; Name: "{commonappdata}\Crab"; Check: IsAdminInstallMode
 
 [UninstallRun]
 Filename: "{app}\crab.exe"; Parameters: "stop"; Flags: runhidden waituntilterminated; RunOnceId: "PedeParaSair"
@@ -106,17 +119,8 @@ Filename: "{app}\crab.exe"; Parameters: "setup-admin uninstall --exe ""{app}\cra
 // Fecha o Crab antes de trocar o crab.exe (atualização). O servidor elevado não aceita o
 // taskkill de um instalador comum: primeiro pede pelo canal local (`crab stop`), que também
 // fecha as janelas; depois o taskkill pega o que sobrou (versões antigas, sem `stop`).
-function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Code: Integer;
-  Exe: String;
-begin
-  Exe := ExpandConstant('{app}\crab.exe');
-  if FileExists(Exe) then
-    Exec(Exe, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM crab.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Result := '';
-end;
+  SetupNeeded: Boolean;
 
 function ExecOk(Cmd, Params: String): Boolean;
 var
@@ -125,12 +129,54 @@ begin
   Result := Exec(ExpandConstant(Cmd), Params, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
-// Já preparado (atualização)? Consultar não pede administrador; só pede se faltar algo, para
-// não mostrar o UAC a cada versão nova.
+function RootKey: Integer;
+begin
+  if IsAdminInstallMode then Result := HKEY_LOCAL_MACHINE else Result := HKEY_CURRENT_USER;
+end;
+
+// Instalando para todos: tira a cópia "só para mim" que um atualizador antigo possa ter criado
+// nesta conta (ele sempre instalava por usuário).
+procedure RemovePerUserCopy;
+var
+  Uninst: String;
+  Code: Integer;
+begin
+  if IsAdminInstallMode and RegQueryStringValue(HKEY_CURRENT_USER,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{15CC3E51-83A5-403B-B8AC-59EFEA2A8EF3}_is1',
+    'UninstallString', Uninst) then
+    Exec(RemoveQuotes(Uninst), '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE,
+      ewWaitUntilTerminated, Code);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+  Exe: String;
+  V: Cardinal;
+begin
+  Exe := ExpandConstant('{app}\crab.exe');
+  if FileExists(Exe) then
+    Exec(Exe, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM crab.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  RemovePerUserCopy;
+  // Já preparado (atualização)? Consultar não pede administrador; só pede se faltar algo, para
+  // não mostrar o UAC a cada versão nova. Decidido aqui, antes de o [Registry] gravar a marca.
+  SetupNeeded := not (ExecOk('{sys}\schtasks.exe', '/query /tn Crab') and
+    ExecOk('{sys}\netsh.exe', 'advfirewall firewall show rule name=Crab'));
+  if IsAdminInstallMode and not (RegQueryDWordValue(HKEY_LOCAL_MACHINE, 'Software\Crab',
+    'AllUsersTask', V) and (V = 1)) then
+    SetupNeeded := True;
+  Result := '';
+end;
+
 function NeedsSystemSetup: Boolean;
 begin
-  Result := not (ExecOk('{sys}\schtasks.exe', '/query /tn Crab') and
-    ExecOk('{sys}\netsh.exe', 'advfirewall firewall show rule name=Crab'));
+  Result := SetupNeeded;
+end;
+
+function AllUsersFlag(Param: String): String;
+begin
+  if IsAdminInstallMode then Result := '--all-users' else Result := '';
 end;
 
 function DisabledFlag(Param: String): String;
@@ -147,8 +193,9 @@ function HasSystemSetup: Boolean;
 var
   V: Cardinal;
 begin
-  Result := (RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\Crab', 'SystemSetup', V) and (V = 1)) or
-    (RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\Crab', 'FirewallRule', V) and (V = 1));
+  Result := (RegQueryDWordValue(RootKey, 'Software\Crab', 'SystemSetup', V) and (V = 1)) or
+    (RegQueryDWordValue(RootKey, 'Software\Crab', 'FirewallRule', V) and (V = 1)) or
+    (RegQueryDWordValue(HKEY_CURRENT_USER, 'Software\Crab', 'SystemSetup', V) and (V = 1));
 end;
 
 function EnvKey(Param: String): String;

@@ -297,7 +297,7 @@ impl Ui {
 }
 
 fn open_log() {
-    match config::data_dir() {
+    match config::log_dir() {
         Ok(dir) => {
             let log = dir.join("crab.log");
             if log.exists() {
