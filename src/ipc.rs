@@ -197,6 +197,32 @@ fn pipe_name() -> String {
     format!(r"\\.\pipe\crab-{user}")
 }
 
+/// Já há um serviço do Crab atendendo esta conta? (Ocupado também conta: ele está lá.)
+#[cfg_attr(not(windows), allow(dead_code))] // no Linux quem sobe é o systemd
+pub fn service_present() -> bool {
+    #[cfg(unix)]
+    {
+        socket_path().is_ok_and(|p| std::os::unix::net::UnixStream::connect(p).is_ok())
+    }
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        // Abrir e soltar na hora pode quebrar a instância do outro lado: aqui só se olha se o
+        // pipe existe (ocupado = 231 também é existir).
+        let name = pipe_name();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let Ok(rt) = rt else { return false };
+        rt.block_on(async {
+            match ClientOptions::new().open(&name) {
+                Ok(_) => true,
+                Err(e) => e.raw_os_error() == Some(231),
+            }
+        })
+    }
+}
+
 /// Conecta no serviço (pela janela).
 pub async fn connect() -> Result<Box<dyn Stream>> {
     #[cfg(unix)]
@@ -277,14 +303,20 @@ impl Listener {
         #[cfg(windows)]
         {
             use tokio::net::windows::named_pipe::ServerOptions;
-            self.next.connect().await?;
+            let connected = self.next.connect().await;
+            // A próxima instância nasce antes de soltar esta: o pipe nunca fica sem nenhuma.
             // SAFETY: `self.sa` vive tanto quanto o Listener.
             let next = unsafe {
                 ServerOptions::new()
                     .reject_remote_clients(true)
                     .create_with_security_attributes_raw(pipe_name(), self.sa.as_ptr())?
             };
-            Ok(Box::new(std::mem::replace(&mut self.next, next)))
+            let this = std::mem::replace(&mut self.next, next);
+            // Um cliente que abriu e fechou rápido (quem só olha se o Crab está rodando) deixa
+            // esta instância inútil: ela sai e a nova fica esperando. Antes, a instância
+            // quebrada ficava e todo mundo recebia "ocupado" dali em diante.
+            connected?;
+            Ok(Box::new(this))
         }
     }
 }

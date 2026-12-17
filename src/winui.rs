@@ -103,13 +103,8 @@ pub fn first_window() -> bool {
         "Local\\crab-gui-{}",
         crate::ipc::user_sid().unwrap_or_default()
     ));
-    // SAFETY: cria (ou abre) um mutex nomeado; o handle fica aberto até o processo sair.
-    let first = unsafe {
-        match CreateMutexW(None, true, &name) {
-            Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,
-            Err(_) => true, // sem mutex, melhor abrir do que não abrir nada
-        }
-    };
+    // SAFETY: ver `mutex_is_new`.
+    let first = unsafe { mutex_is_new(&name) };
     if !first {
         // A outra pode estar nascendo ainda: espera um pouco pela janela dela.
         for _ in 0..30 {
@@ -195,11 +190,25 @@ pub fn single(name: &str) -> bool {
         "Local\\{name}-{}",
         crate::ipc::user_sid().unwrap_or_default()
     ));
-    // SAFETY: cria (ou abre) um mutex nomeado; o handle fica aberto até o processo sair.
+    // SAFETY: ver `mutex_is_new`.
+    unsafe { mutex_is_new(&name) }
+}
+
+/// Cria o mutex nomeado; `true` se este processo é o primeiro. Acesso negado também quer
+/// dizer que já existe: um processo elevado (a janela aberta pela bandeja do servidor elevado)
+/// criou e uma janela comum não consegue abrir.
+///
+/// # Safety
+/// O handle fica aberto até o processo sair (de propósito).
+unsafe fn mutex_is_new(name: &HSTRING) -> bool {
+    // SAFETY: chamada simples; o handle não é fechado.
     unsafe {
-        match CreateMutexW(None, true, &name) {
+        match CreateMutexW(None, true, name) {
             Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,
-            Err(_) => true,
+            Err(e) => {
+                // 5 = acesso negado: existe, de outro nível de privilégio.
+                e.code() != windows::Win32::Foundation::E_ACCESSDENIED
+            }
         }
     }
 }

@@ -16,7 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE},
@@ -216,10 +216,32 @@ pub fn install(user: &str, exe: &Path) -> Result<()> {
         );
     }
     info!(%user, "tarefa de início elevado criada");
+    allow_users_to_run();
 
     // O início automático antigo (chave Run, sem elevação) sai, para não subirem dois.
     crate::autostart::remove_run_key();
     Ok(())
+}
+
+/// Deixa qualquer conta rodar a tarefa (o "Iniciar o Crab" da janela e o atalho do menu rodam
+/// sem elevação). Sem isso o Windows nega ("Acesso negado") e o Crab subia sem privilégios. A
+/// tarefa continua subindo o Crab elevado para quem é administrador. O `schtasks` não aplica
+/// a permissão do XML; vai pela API do Agendador.
+fn allow_users_to_run() {
+    let script = format!(
+        "$s = New-Object -ComObject Schedule.Service; $s.Connect(); \
+         $t = $s.GetFolder('\\').GetTask('{TASK}'); \
+         $t.SetSecurityDescriptor('D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;AU)', 0)"
+    );
+    let ok = quiet("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok {
+        info!("a tarefa pode ser rodada por qualquer conta");
+    } else {
+        warn!("não deu para liberar a tarefa para as contas sem administrador");
+    }
 }
 
 /// Regras do firewall: apaga tudo que cita o crab.exe (inclusive os bloqueios que o Windows
@@ -306,6 +328,65 @@ pub fn restart_elevated() -> ! {
         .spawn();
     info!("reiniciando o servidor elevado");
     std::process::exit(0)
+}
+
+/// Encerra outros servidores do Crab nesta sessão do Windows. Chamado por quem vai ser o
+/// servidor (nenhum outro atende o canal local): os que sobraram estão travados (ex.: os que a
+/// v0.12.0 deixava a cada "Iniciar o Crab"), segurando a porta e um ícone na bandeja cada.
+pub fn kill_stale_servers() {
+    let me = std::process::id();
+    let script = format!(
+        "$s = (Get-Process -Id {me}).SessionId; \
+         $p = Get-CimInstance Win32_Process -Filter \"Name='crab.exe'\" | \
+           Where-Object {{ $_.ProcessId -ne {me} -and $_.SessionId -eq $s -and $_.CommandLine -match ' server' }}; \
+         foreach ($x in $p) {{ Stop-Process -Id $x.ProcessId -Force -ErrorAction SilentlyContinue }}; \
+         @($p).Count"
+    );
+    let out = quiet("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdout(std::process::Stdio::piped())
+        .output();
+    match out {
+        Ok(o) => {
+            let n: u32 = String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(0);
+            if n > 0 {
+                warn!(
+                    n,
+                    "cópias antigas do Crab travadas nesta sessão foram encerradas"
+                );
+            }
+        }
+        Err(err) => debug!(%err, "não deu para procurar cópias antigas"),
+    }
+}
+
+/// Rodando elevado: tira os bloqueios do firewall que o Windows cria para o crab.exe quando
+/// alguém fecha o aviso "permitir acesso" com Cancelar. Eles vencem a regra que libera o Crab
+/// e o outro computador deixa de conectar.
+pub fn remove_firewall_blocks() {
+    let Ok(exe) = exe_path() else { return };
+    let exe = exe.display().to_string().replace('\'', "''");
+    let script = format!(
+        "$r = Get-NetFirewallApplicationFilter -Program '{exe}' -ErrorAction SilentlyContinue | \
+           Get-NetFirewallRule | Where-Object {{ $_.Action -eq 'Block' }}; \
+         $r | Remove-NetFirewallRule; @($r).Count"
+    );
+    if let Ok(o) = quiet("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdout(std::process::Stdio::piped())
+        .output()
+    {
+        let n: u32 = String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if n > 0 {
+            warn!(n, "bloqueios do firewall para o Crab removidos");
+        }
+    }
 }
 
 /// O crab.exe instalado (para o setup e a tarefa).

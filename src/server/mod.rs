@@ -138,6 +138,7 @@ impl Control {
     }
 
     /// Lado do primeiro cliente (a bandeja mostra só esse).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn side(&self) -> Side {
         self.first_client()
             .map_or(self.default_side, |(_, p)| p.side)
@@ -914,7 +915,12 @@ impl crate::service::Backend for Control {
             interface: self.interface.lock().unwrap().clone(),
             local_screen: local_screen(),
             peer_screen: first.map(|c| c.screen),
-            side: first.map_or_else(|| self.side(), |c| c.place.side),
+            // Sem `self.side()`: ele trava `clients` de novo (já travado aqui) e a janela
+            // ficava sem resposta para sempre enquanto nenhum computador estava conectado.
+            side: first.map_or_else(
+                || peers.first().and_then(|p| p.side).unwrap_or(default_side),
+                |c| c.place.side,
+            ),
             switch_key: self.switch_key(),
             peers,
             paused: false,
@@ -1066,4 +1072,28 @@ fn store_place(p: &mut Peer, place: Place) {
 /// Dois trechos no mesmo lado que se cruzam.
 fn overlaps(a: &Place, b: &Place) -> bool {
     a.side == b.side && a.start < b.end && b.start < a.end
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::service::Backend;
+
+    /// A janela pede o estado sem nenhum computador conectado: não pode travar (a v0.10 a
+    /// v0.12 travavam aqui e o canal local parava de responder).
+    #[test]
+    fn estado_sem_clientes_nao_trava() {
+        let control = super::Control::new(&Default::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = control.clone();
+        std::thread::spawn(move || {
+            let _ = c.state();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+            "state() travou"
+        );
+        // E de novo (o travamento antigo segurava a lista de clientes para sempre).
+        let _ = control.state();
+    }
 }

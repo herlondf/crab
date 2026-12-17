@@ -198,12 +198,7 @@ mod imp {
     /// Garante o servidor rodando (para `crab open`): se o canal da janela não responde,
     /// inicia o servidor em segundo plano.
     pub fn ensure_running() {
-        let running = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .ok()
-            .is_some_and(|rt| rt.block_on(crate::ipc::connect()).is_ok());
-        if running {
+        if crate::ipc::service_present() {
             return;
         }
         // A tarefa sobe o servidor elevado; sem ela, sobe comum.
