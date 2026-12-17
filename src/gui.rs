@@ -141,6 +141,7 @@ async fn channel(
                         repaint();
                     }
                     Some(Event::Closing) => std::process::exit(0),
+                    Some(Event::Frame(_)) => {} // só a janela da tela pede quadros
                     Some(Event::Log(lines)) => {
                         let mut m = model.lock().unwrap();
                         for l in lines {
@@ -693,6 +694,19 @@ impl App {
                     {
                         self.send(Cmd::Forget(p.fingerprint.clone()));
                     }
+                    // Servidor: ver a tela dele (se ele compartilhar).
+                    if p.side.is_some() {
+                        let mut on = p.stream;
+                        if ui
+                            .checkbox(&mut on, "Ver a tela")
+                            .on_hover_text(
+                                "Ao entrar neste computador, a tela dele aparece num canto (Ctrl+Alt+M: tela cheia). Ele precisa ligar \"Mostrar a tela\" no Crab dele.",
+                            )
+                            .changed()
+                        {
+                            self.send(Cmd::SetPeerStream(p.fingerprint.clone(), on));
+                        }
+                    }
                 });
             });
         }
@@ -996,6 +1010,26 @@ impl App {
 
     fn preferences(&mut self, ui: &mut egui::Ui, s: &State) {
         section(ui, "Preferências", |ui| {
+            if let Some(share) = &s.share_screen {
+                let mut on = share.on;
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut on, "Mostrar a tela deste computador no Windows")
+                        .on_hover_text(
+                            "Útil quando este computador fica longe da vista: ao entrar nele, a tela aparece no Windows. O Crab reinicia e o sistema pede permissão para compartilhar a tela uma vez.",
+                        )
+                        .changed()
+                    {
+                        self.send(Cmd::SetShareScreen(on));
+                    }
+                    if share.on && !share.ready {
+                        ui.label(
+                            RichText::new("sem tela: veja o log (falta o GStreamer do PipeWire?)")
+                                .color(AMBER),
+                        );
+                    }
+                });
+            }
             let label = match s.role {
                 Role::Server => "Iniciar com o Windows",
                 Role::Client => "Iniciar com a sessão",

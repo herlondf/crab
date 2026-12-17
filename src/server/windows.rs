@@ -129,6 +129,32 @@ fn paste_files(code: u32, pressed: bool, active: Option<ClientId>) -> bool {
     }
 }
 
+/// `Ctrl+Alt+M` com o foco num computador que mostra a tela: miniatura ↔ tela cheia. O M
+/// fica no Windows (não vai ao cliente) até soltar.
+fn maximize_key(code: u32, pressed: bool, active: Option<ClientId>) -> bool {
+    const KEY_M: u32 = 50;
+    static EAT_M: AtomicBool = AtomicBool::new(false);
+    if code != KEY_M {
+        return false;
+    }
+    if EAT_M.load(Ordering::Relaxed) {
+        if !pressed {
+            EAT_M.store(false, Ordering::Relaxed);
+        }
+        return true;
+    }
+    let Some(active) = active else { return false };
+    if pressed
+        && CTRL.load(Ordering::Relaxed)
+        && ALT.load(Ordering::Relaxed)
+        && crate::screen::toggle_maximize(active)
+    {
+        EAT_M.store(true, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
 /// O texto que veio do cliente e foi posto no clipboard, para não devolvê-lo.
 static LAST_REMOTE_CLIP: Mutex<Option<String>> = Mutex::new(None);
 
@@ -152,6 +178,7 @@ pub fn start(cfg: &ServerConfig) -> Result<(Arc<dyn Platform>, Events)> {
 
     let (tx, rx) = mpsc::unbounded_channel();
     crate::files::set_outbox_many(tx.clone());
+    crate::screen::set_outbox(tx.clone());
     if HOOKS
         .set(Hooks {
             focus: Mutex::new(Focus::new(switch_key, local)),
@@ -384,7 +411,7 @@ fn handle_key(hooks: &Hooks, info: &KBDLLHOOKSTRUCT) -> bool {
         .get_or_insert_with(Default::default)
         .insert(code, info.vkCode);
     prune(&mut focus);
-    if paste_files(code, pressed, focus.active()) {
+    if paste_files(code, pressed, focus.active()) || maximize_key(code, pressed, focus.active()) {
         return true;
     }
     let out = focus.key(code, pressed);

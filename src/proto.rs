@@ -12,7 +12,14 @@ pub const VERSION: u16 = 1;
 
 /// Vai no `Welcome`: a partir de 2 o servidor entende arquivos (`FilesOffer` e companhia). O
 /// cliente continua mandando `VERSION` no `Hello`, para não ser recusado por servidor antigo.
-pub const FEATURES: u16 = 2;
+/// 3: também a tela (miniatura e tela cheia, `ScreenShare` e companhia).
+pub const FEATURES: u16 = 3;
+/// Versão do `Welcome` a partir da qual o servidor entende arquivos.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
+pub const FILES_SINCE: u16 = 2;
+/// Versão do `Welcome` a partir da qual o servidor mostra a tela dos clientes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const SCREEN_SINCE: u16 = 3;
 
 /// Porta TCP padrão.
 pub const PORT: u16 = 24801;
@@ -143,6 +150,23 @@ pub enum Msg {
     DataOpen {
         offer: u64,
         client_sends: bool,
+    },
+
+    // ---- Tela (só entre lados com `FEATURES` >= 3; ver `screen.rs`)
+    /// Cliente → servidor: este computador pode mostrar a tela dele (tamanho em pixels).
+    ScreenShare {
+        width: u32,
+        height: u32,
+    },
+    /// Servidor → cliente: mande a tela (0: pare; 1: miniatura; 2: tela cheia).
+    StreamWanted {
+        quality: u8,
+    },
+    /// Primeira mensagem de uma conexão de tela, no lugar do `Hello`.
+    StreamOpen,
+    /// Um quadro da tela, em JPEG (na conexão de tela).
+    Frame {
+        jpeg: Vec<u8>,
     },
 }
 

@@ -475,6 +475,30 @@ impl Server {
             debug!(%peer_addr, client_sends, "conexão de dados");
             return crate::files::serve_data(&mut tls, offer, client_sends).await;
         }
+        // Conexão da tela: quadros de um cliente conectado.
+        if let Some(Msg::StreamOpen) = hello {
+            let id = self
+                .control
+                .clients
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, c)| c.fingerprint == fingerprint)
+                .map(|(&id, _)| id)
+                .context("conexão de tela de um computador sem sessão")?;
+            debug!(%peer_addr, "conexão da tela");
+            loop {
+                match timeout(Duration::from_secs(30), proto::read_msg(&mut tls)).await {
+                    Ok(Ok(Some(Msg::Frame { jpeg }))) => crate::screen::publish(id, jpeg),
+                    Ok(Ok(Some(other))) => debug!(?other, "mensagem ignorada na conexão da tela"),
+                    Ok(Ok(None)) => return Ok(()),
+                    Ok(Err(err)) => return Err(err),
+                    // Tela parada: o GStreamer manda o último quadro a cada segundo; 30 s sem
+                    // nada é conexão morta.
+                    Err(_) => bail!("a conexão da tela parou"),
+                }
+            }
+        }
         // Buffer de envio pequeno só na conexão do teclado e do mouse.
         let _ = socket2::SockRef::from(tls.get_ref().0).set_send_buffer_size(SEND_BUFFER);
         let (rd, mut wr) = tokio::io::split(tls);
@@ -640,6 +664,7 @@ impl Server {
                     .join(":")
             }),
             side: None,
+            stream: None,
         });
         peers.save()?;
         info!(%name, "pareado");
@@ -699,9 +724,20 @@ impl Server {
                                 tokio::time::sleep(MOTION_EVERY - since).await;
                                 drain(&mut events, &mut batch);
                             }
-                            let batch = proto::coalesce(batch);
+                            let mut batch = proto::coalesce(batch);
                             if batch.iter().any(|m| matches!(m, Msg::Motion { .. })) {
                                 last_motion = Instant::now();
+                            }
+                            // O foco entrou ou saiu: pede a tela (ou para de pedir).
+                            let focus = batch.iter().rev().find_map(|m| match m {
+                                Msg::Enter { .. } => Some(true),
+                                Msg::Leave => Some(false),
+                                _ => None,
+                            });
+                            if let Some(entered) = focus
+                                && let Some(msg) = crate::screen::on_focus(id, entered)
+                            {
+                                batch.push(msg);
                             }
                             timeout(WRITE_TIMEOUT, proto::write_batch(&mut wr, &batch))
                                 .await
@@ -723,6 +759,18 @@ impl Server {
                             }
                             Some(Ok(Some(Msg::FilesOffer { id: offer_id, names, total }))) => {
                                 crate::files::offer_remote(id, offer_id, names, total);
+                            }
+                            Some(Ok(Some(Msg::ScreenShare { width, height }))) => {
+                                debug!(width, height, "o cliente pode mostrar a tela");
+                                let fp = self
+                                    .control
+                                    .clients
+                                    .lock()
+                                    .unwrap()
+                                    .get(&id)
+                                    .map(|c| c.fingerprint.clone())
+                                    .unwrap_or_default();
+                                crate::screen::register(id, peer, &fp);
                             }
                             Some(Ok(Some(Msg::PasteFiles { id: offer_id }))) => {
                                 crate::files::spawn(crate::files::receive_here(offer_id));
@@ -772,6 +820,7 @@ impl Server {
         self.control.net.cancel_test();
         self.platform.set_client(id, None);
         crate::files::set_peer(id, None);
+        crate::screen::unregister(id);
         result
     }
 }
@@ -792,6 +841,7 @@ impl crate::service::Backend for Control {
                     side: Some(live.map_or(p.side.unwrap_or(default_side), |c| c.side)),
                     screen: live.map(|c| c.screen),
                     latency_ms: live.and_then(|c| c.latency.ms()),
+                    stream: p.stream.unwrap_or(true),
                     name: p.name,
                     fingerprint: p.fingerprint,
                 }
@@ -838,6 +888,8 @@ impl crate::service::Backend for Control {
             latency_ms: first.and_then(|c| c.latency.ms()),
             net: Some(ipc::NetView::now(&self.net)),
             files: Some(crate::files::ipc_view()),
+            share_screen: None,
+            screen: crate::screen::view(),
             elevated: elevated_state(),
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
@@ -898,6 +950,19 @@ impl crate::service::Backend for Control {
             | Cmd::SetSaveDir(_)
             | Cmd::ChooseSaveDir => {}
             Cmd::SetPeerSide(fp, side) => self.set_peer_side(&fp, side),
+            Cmd::SetPeerStream(fp, on) => {
+                let result = Peers::load().and_then(|mut peers| {
+                    if let Some(p) = peers.clients.iter_mut().find(|p| p.fingerprint == fp) {
+                        p.stream = Some(on);
+                    }
+                    peers.save()
+                });
+                match result {
+                    Ok(()) => info!(on, "tela do computador ligada/desligada"),
+                    Err(err) => warn!("não deu para gravar: {err:#}"),
+                }
+            }
+            Cmd::SetShareScreen(_) | Cmd::WatchScreen => {}
         }
     }
 }

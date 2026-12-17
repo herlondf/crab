@@ -83,6 +83,10 @@ pub struct Control {
     net: crate::net::NetStats,
     /// Telas deste computador, pelo EIS.
     screens: std::sync::Mutex<Vec<crate::proto::Rect>>,
+    /// Mostrar a tela deste computador no servidor (config.toml).
+    share_screen: bool,
+    /// A tela está pronta para ser mostrada (portal e GStreamer ok).
+    screen_ready: std::sync::atomic::AtomicBool,
 }
 
 impl Control {
@@ -96,6 +100,8 @@ impl Control {
             latency: Default::default(),
             net: Default::default(),
             screens: std::sync::Mutex::new(Vec::new()),
+            share_screen: cfg.share_screen,
+            screen_ready: Default::default(),
         })
     }
 
@@ -168,6 +174,7 @@ impl crate::service::Backend for Control {
                     side: None,
                     screen: None,
                     latency_ms: None,
+                    stream: false,
                 })
                 .collect(),
             paused: *self.paused.borrow(),
@@ -175,6 +182,11 @@ impl crate::service::Backend for Control {
             latency_ms: if connected { self.latency.ms() } else { None },
             net: Some(crate::ipc::NetView::now(&self.net)),
             files: Some(crate::files::ipc_view()),
+            share_screen: Some(crate::ipc::ShareScreen {
+                on: self.share_screen,
+                ready: self.screen_ready.load(std::sync::atomic::Ordering::Relaxed),
+            }),
+            screen: None,
             elevated: None,
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
@@ -212,7 +224,23 @@ impl crate::service::Backend for Control {
             | Cmd::CancelTransfer
             | Cmd::SetSaveDir(_)
             | Cmd::ChooseSaveDir
-            | Cmd::SetPeerSide(..) => {}
+            | Cmd::SetPeerSide(..)
+            | Cmd::SetPeerStream(..)
+            | Cmd::WatchScreen => {}
+            Cmd::SetShareScreen(on) => {
+                config::update(|c| c.client.share_screen = on);
+                info!(on, "mostrar a tela no servidor: reiniciando o Crab");
+                if std::env::var_os("INVOCATION_ID").is_some() {
+                    // O systemd sobe de novo (Restart=always); a sessão do portal nova pede a
+                    // tela (ou deixa de pedir).
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(500));
+                        std::process::exit(0);
+                    });
+                } else {
+                    warn!("feche e abra o Crab para valer");
+                }
+            }
         }
     }
 }
@@ -221,11 +249,20 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
     let identity = Identity::load_or_create(&config::data_dir()?)?;
     let name = control.name.clone();
 
-    let (injector, clipboard) = if dry_run {
+    let want_screen = control.share_screen || super::screen::test_requested();
+    let gst = want_screen && super::screen::gstreamer_ok();
+    let (injector, clipboard, capture) = if dry_run {
         warn!("dry-run: nada é injetado nem vai para o clipboard; só o log");
-        (Injector::dry_run(), None)
+        let capture = (gst && super::screen::test_requested())
+            .then(|| Arc::new(super::screen::Capture::test()));
+        (Injector::dry_run(), None, capture)
     } else {
-        let portal = PortalSession::open().await?;
+        let mut portal = PortalSession::open(gst && !super::screen::test_requested()).await?;
+        let capture = if super::screen::test_requested() && gst {
+            Some(Arc::new(super::screen::Capture::test()))
+        } else {
+            portal.capture.take().map(Arc::new)
+        };
         let mut injector = Injector::start(portal.connect_eis().await?).await?;
         timeout(Duration::from_secs(5), injector.wait_ready())
             .await
@@ -238,8 +275,11 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
             warn!("o portal não liberou o clipboard; só teclado e mouse");
             None
         };
-        (injector, clipboard)
+        (injector, clipboard, capture)
     };
+    control
+        .screen_ready
+        .store(capture.is_some(), std::sync::atomic::Ordering::Relaxed);
     info!(screens = ?injector.screens(), "injeção pronta");
     *control.screens.lock().unwrap() = injector.screens();
     let mut clip_changes = clipboard.as_ref().and_then(|c| c.take_changes());
@@ -272,6 +312,7 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
                 clipboard.as_deref(),
                 &mut clip_changes,
                 &mut files_out,
+                capture.as_ref(),
                 &control,
             ) => Some(r),
             _ = paused.wait_for(|p| *p) => None,
@@ -350,6 +391,7 @@ async fn find_server(server: &str, pinned: Option<&Peer>) -> Result<(SocketAddr,
     Ok((first.addr, first.name.clone()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_once(
     identity: &Identity,
     name: &str,
@@ -357,6 +399,7 @@ async fn connect_once(
     clipboard: Option<&TextClipboard>,
     clip_changes: &mut Option<mpsc::UnboundedReceiver<()>>,
     files_out: &mut mpsc::UnboundedReceiver<Msg>,
+    capture: Option<&Arc<super::screen::Capture>>,
     control: &Control,
 ) -> Result<()> {
     let peers = Peers::load()?;
@@ -438,6 +481,7 @@ async fn connect_once(
             fingerprint: server_fp,
             mac: None,
             side: None,
+            stream: None,
         });
         peers.save()?;
         info!(server = %server_name, "pareado");
@@ -445,11 +489,24 @@ async fn connect_once(
     info!(server = %server_name, %addr, "conectado");
     // Arquivos só com servidor que entende (Crab antigo derrubaria a conexão).
     while files_out.try_recv().is_ok() {} // pedidos de antes da conexão não valem
-    let files_ok = features >= proto::FEATURES;
+    let files_ok = features >= proto::FILES_SINCE;
     if files_ok {
         proto::write_msg(&mut wr, &Msg::Features).await?;
         crate::files::set_peer(1, Some(&server_name));
     }
+    // A tela: só com servidor que mostra.
+    let capture = capture.filter(|_| features >= proto::SCREEN_SINCE);
+    if let Some(c) = capture {
+        proto::write_msg(
+            &mut wr,
+            &Msg::ScreenShare {
+                width: c.size.0,
+                height: c.size.1,
+            },
+        )
+        .await?;
+    }
+    let mut stream_task: Option<tokio::task::JoinHandle<()>> = None;
     control.status.send_replace(Status::Connected {
         peer: server_name.clone(),
     });
@@ -537,6 +594,19 @@ async fn connect_once(
                                     crate::files::fetch(id, |sends| link.open(id, sends)).await;
                                 });
                             }
+                            Msg::StreamWanted { quality } => {
+                                if let Some(old) = stream_task.take() {
+                                    old.abort();
+                                }
+                                if let (Some(c), true) = (capture, quality > 0) {
+                                    let (c, link) = (c.clone(), link.clone());
+                                    stream_task = Some(tokio::spawn(async move {
+                                        if let Err(err) = send_screen(c, link, quality).await {
+                                            warn!("tela: {err:#}");
+                                        }
+                                    }));
+                                }
+                            }
                             Msg::Pull { id } => {
                                 let link = link.clone();
                                 tokio::spawn(async move {
@@ -603,6 +673,9 @@ async fn connect_once(
     }
     .await;
     reader.abort();
+    if let Some(t) = stream_task.take() {
+        t.abort();
+    }
     control.latency.clear();
     control.net.cancel_test();
     crate::files::set_peer(1, None);
@@ -644,6 +717,56 @@ impl DataLink {
         )
         .await?;
         Ok(tls)
+    }
+
+    /// A conexão da tela (só quadros, deste lado para o servidor).
+    async fn open_stream(&self) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr))
+            .await
+            .context("o servidor não respondeu")??;
+        tcp.set_nodelay(true)?;
+        let connector = tokio_rustls::TlsConnector::from(self.config.clone());
+        let mut tls = timeout(CONNECT_TIMEOUT, connector.connect(tls::server_name(), tcp))
+            .await
+            .context("TLS demorou demais")??;
+        anyhow::ensure!(
+            tls::peer_fingerprint(tls.get_ref().1)? == self.fingerprint,
+            "o certificado do servidor mudou"
+        );
+        proto::write_msg(&mut tls, &Msg::StreamOpen).await?;
+        Ok(tls)
+    }
+}
+
+/// Manda a tela ao servidor até ele pedir para parar (a task é abortada).
+async fn send_screen(
+    capture: Arc<super::screen::Capture>,
+    link: DataLink,
+    quality: u8,
+) -> Result<()> {
+    let mut running = capture.start(quality).await?;
+    let mut conn = link.open_stream().await?;
+    loop {
+        running
+            .frames
+            .changed()
+            .await
+            .context("o GStreamer parou")?;
+        let Some(jpeg) = running.frames.borrow_and_update().clone() else {
+            continue;
+        };
+        // Um quadro por vez: com a rede lenta, os do meio ficam para trás (só o mais novo vai).
+        timeout(
+            Duration::from_secs(10),
+            proto::write_msg(
+                &mut conn,
+                &Msg::Frame {
+                    jpeg: jpeg.to_vec(),
+                },
+            ),
+        )
+        .await
+        .context("o servidor parou de receber a tela")??;
     }
 }
 

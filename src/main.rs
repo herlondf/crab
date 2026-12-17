@@ -16,10 +16,12 @@ mod net;
 mod netif;
 mod netopt;
 mod proto;
+mod screen;
 mod server;
 mod service;
 mod tls;
 mod update;
+mod viewer;
 #[cfg(windows)]
 mod winui;
 
@@ -55,6 +57,9 @@ enum Command {
     },
     /// Abre a janela do Crab.
     Gui,
+    /// A tela do computador com o foco (aberta pelo servidor).
+    #[command(hide = true)]
+    Tela,
     /// Mostra a placa de rede escolhida, o certificado e os pares.
     Info,
     /// Envia arquivos ou pastas ao outro computador (ele pergunta onde salvar).
@@ -150,6 +155,10 @@ fn main() -> Result<()> {
         Command::Start => {
             autostart::ensure_running();
             return Ok(());
+        }
+        Command::Tela => {
+            hide_own_console();
+            return viewer::run();
         }
         _ => {}
     }
@@ -292,7 +301,9 @@ async fn run(command: Command) -> Result<()> {
             }
         }
         Command::Uninstall => autostart::uninstall(),
-        Command::Gui | Command::Open | Command::Start => unreachable!("tratados em main"),
+        Command::Gui | Command::Open | Command::Start | Command::Tela => {
+            unreachable!("tratados em main")
+        }
         #[cfg(target_os = "linux")]
         Command::Probe(args) => probe::run(args).await,
     }
@@ -322,6 +333,7 @@ async fn run_server(cfg: Config, args: ServerArgs) -> Result<()> {
     tracing::warn!("fora do Windows o servidor é só uma demonstração para testar o cliente");
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     files::set_outbox_many(tx.clone());
+    screen::set_outbox(tx.clone());
     let platform = std::sync::Arc::new(server::demo::Demo::new(tx, args.text, args.yes));
     let control = server::Control::new(&cfg.server);
     service::spawn(control.clone(), control.status());

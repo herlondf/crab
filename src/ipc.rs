@@ -30,6 +30,8 @@ pub struct PeerInfo {
     pub screen: Option<Rect>,
     /// Servidor: tempo de ida e volta até ele, quando conectado.
     pub latency_ms: Option<u32>,
+    /// Servidor: mostrar a tela dele quando o foco entrar (se ele compartilhar).
+    pub stream: bool,
 }
 
 /// Tudo o que a janela mostra.
@@ -61,6 +63,10 @@ pub struct State {
     pub net: Option<NetView>,
     /// Arquivos: se dá para enviar, a cópia em andamento e a pasta fixa.
     pub files: Option<FilesView>,
+    /// Cliente: mostrar a tela deste computador no servidor.
+    pub share_screen: Option<ShareScreen>,
+    /// Servidor: a tela que a janela da tela mostra agora.
+    pub screen: Option<crate::screen::ScreenView>,
     /// Servidor no Windows: roda como administrador? (Sem isso, programas elevados ficam
     /// sem teclado e mouse compartilhados.) `None` fora do Windows.
     pub elevated: Option<bool>,
@@ -68,6 +74,14 @@ pub struct State {
     pub update_available: Option<String>,
     /// Andamento ou erro da atualização.
     pub update_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShareScreen {
+    /// Ligado nas preferências.
+    pub on: bool,
+    /// Funcionando (portal liberou a tela e o GStreamer está instalado).
+    pub ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,6 +153,12 @@ pub enum Cmd {
     ChooseSaveDir,
     /// Servidor: muda o lado de um cliente (impressão digital).
     SetPeerSide(String, Side),
+    /// Servidor: mostrar ou não a tela de um cliente (impressão digital).
+    SetPeerStream(String, bool),
+    /// Cliente: mostrar a tela deste computador no servidor (reinicia o Crab).
+    SetShareScreen(bool),
+    /// A janela da tela quer receber os quadros (`Event::Frame`).
+    WatchScreen,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,6 +167,8 @@ pub enum Event {
     Log(Vec<String>),
     /// O Crab vai sair (atualização, desinstalação): a janela fecha junto.
     Closing,
+    /// Um quadro da tela vista (só para quem pediu `WatchScreen`).
+    Frame(Vec<u8>),
 }
 
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -394,12 +416,15 @@ mod tests {
                 side: None,
                 screen: None,
                 latency_ms: None,
+                stream: true,
             }],
             paused: false,
             autostart: Some(true),
             latency_ms: Some(4),
             net: None,
             files: None,
+            share_screen: None,
+            screen: None,
             elevated: Some(true),
             update_available: Some("0.5.0".into()),
             update_status: None,
