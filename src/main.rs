@@ -321,7 +321,7 @@ async fn run_server(cfg: Config, _args: ServerArgs) -> Result<()> {
 async fn run_server(cfg: Config, args: ServerArgs) -> Result<()> {
     tracing::warn!("fora do Windows o servidor é só uma demonstração para testar o cliente");
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    files::set_outbox(tx.clone());
+    files::set_outbox_many(tx.clone());
     let platform = std::sync::Arc::new(server::demo::Demo::new(tx, args.text, args.yes));
     let control = server::Control::new(&cfg.server);
     service::spawn(control.clone(), control.status());
@@ -498,9 +498,9 @@ async fn enviar(paths: Vec<std::path::PathBuf>) -> Result<()> {
         files.available,
         "o outro computador não está conectado ou não recebe arquivos (atualize o Crab dele)"
     );
+    let before = files.transfer.map_or(0, |t| t.seq);
     proto::write_frame(&mut wr, &ipc::Cmd::SendPaths(abs)).await?;
     println!("Enviado o pedido; o outro computador pergunta onde salvar…");
-    let mut started = false;
     let mut last = String::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     loop {
@@ -508,12 +508,15 @@ async fn enviar(paths: Vec<std::path::PathBuf>) -> Result<()> {
         let Some(t) = s.files.and_then(|f| f.transfer) else {
             continue;
         };
-        if !t.sending {
+        // Só a cópia que este pedido começou.
+        if !t.sending || t.seq <= before {
+            if std::time::Instant::now() > deadline {
+                anyhow::bail!("o outro computador não buscou os arquivos (cancelou onde salvar?)");
+            }
             continue;
         }
         match t.state {
             TransferState::Running => {
-                started = true;
                 let line = format!(
                     "{} de {} ({} de {} arquivos)",
                     files::human(t.done),
@@ -526,7 +529,7 @@ async fn enviar(paths: Vec<std::path::PathBuf>) -> Result<()> {
                     last = line;
                 }
             }
-            TransferState::Done if started => {
+            TransferState::Done => {
                 println!(
                     "Pronto: {} arquivos, {}",
                     t.files_total,
@@ -534,12 +537,8 @@ async fn enviar(paths: Vec<std::path::PathBuf>) -> Result<()> {
                 );
                 return Ok(());
             }
-            TransferState::Failed(e) if started => anyhow::bail!("falhou: {e}"),
-            TransferState::Cancelled if started => anyhow::bail!("cancelado"),
-            _ => {}
-        }
-        if !started && std::time::Instant::now() > deadline {
-            anyhow::bail!("o outro computador não buscou os arquivos (cancelou onde salvar?)");
+            TransferState::Failed(e) => anyhow::bail!("falhou: {e}"),
+            TransferState::Cancelled => anyhow::bail!("cancelado"),
         }
     }
 }

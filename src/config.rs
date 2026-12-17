@@ -239,6 +239,9 @@ pub struct Peer {
     pub fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
+    /// Servidor: de que lado da tela do servidor este cliente fica.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<Side>,
 }
 
 impl Peers {

@@ -24,6 +24,12 @@ pub struct PeerInfo {
     pub name: String,
     pub fingerprint: String,
     pub connected: bool,
+    /// Servidor: de que lado fica este cliente.
+    pub side: Option<Side>,
+    /// Servidor: a tela dele, quando conectado.
+    pub screen: Option<Rect>,
+    /// Servidor: tempo de ida e volta até ele, quando conectado.
+    pub latency_ms: Option<u32>,
 }
 
 /// Tudo o que a janela mostra.
@@ -131,6 +137,8 @@ pub enum Cmd {
     SetSaveDir(Option<String>),
     /// Escolher a pasta fixa pelo seletor.
     ChooseSaveDir,
+    /// Servidor: muda o lado de um cliente (impressão digital).
+    SetPeerSide(String, Side),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -383,6 +391,9 @@ mod tests {
                 name: "hd-fedora".into(),
                 fingerprint: "abc".into(),
                 connected: true,
+                side: None,
+                screen: None,
+                latency_ms: None,
             }],
             paused: false,
             autostart: Some(true),

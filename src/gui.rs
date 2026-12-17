@@ -192,8 +192,8 @@ struct App {
     /// Campo "endereço fixo" do cliente enquanto o usuário edita.
     server_edit: Option<String>,
     log_filter: String,
-    /// Posição do Fedora enquanto é arrastado no editor de disposição.
-    dragging: Option<Pos2>,
+    /// Computador sendo arrastado no editor de disposição (impressão digital e posição).
+    dragging: Option<(String, Pos2)>,
     confirm_quit: bool,
     /// Windows: quando o ícone foi posto na janela (é reposto de tempos em tempos).
     #[cfg(windows)]
@@ -343,7 +343,7 @@ impl App {
                         s.name,
                         match s.role {
                             Role::Server => "Windows, servidor (o teclado e o mouse ficam aqui)",
-                            Role::Client => "Fedora, cliente (usa o teclado e o mouse do Windows)",
+                            Role::Client => "Linux, cliente (usa o teclado e o mouse do Windows)",
                         }
                     ),
                     None => "Um teclado e um mouse para dois computadores".into(),
@@ -490,7 +490,8 @@ impl App {
                         ui.label(RichText::new(code).size(24.0).monospace().strong());
                     });
                     ui.label(
-                        RichText::new("Aceite só se o mesmo código aparecer no Fedora.").weak(),
+                        RichText::new("Aceite só se o mesmo código aparecer no outro computador.")
+                            .weak(),
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -540,7 +541,7 @@ impl App {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "O Fedora acha este Windows sozinho na rede. Se não achar, use o endereço acima no Crab do Fedora.",
+                    "Os outros computadores acham este Windows sozinhos na rede. Se algum não achar, use o endereço acima no Crab dele.",
                 )
                 .weak(),
             );
@@ -548,11 +549,14 @@ impl App {
 
         section(ui, "Disposição das telas", |ui| {
             ui.label(
-                RichText::new("Arraste o Fedora para o lado em que ele fica na sua mesa.").weak(),
+                RichText::new(
+                    "Arraste cada computador para o lado em que ele fica na sua mesa. A tecla de troca passa por todos, na ordem em que conectaram.",
+                )
+                .weak(),
             );
             ui.add_space(4.0);
-            if let Some(side) = self.layout_editor(ui, s) {
-                self.send(Cmd::SetSide(side));
+            if let Some((fp, side)) = self.layout_editor(ui, s) {
+                self.send(Cmd::SetPeerSide(fp, side));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -575,7 +579,7 @@ impl App {
         section(ui, "Computadores pareados", |ui| {
             if s.peers.is_empty() {
                 ui.label(
-                    RichText::new("Nenhum ainda. Abra o Crab no Fedora: aqui aparece uma caixa com o código para confirmar.")
+                    RichText::new("Nenhum ainda. Abra o Crab no outro computador (Fedora, Debian...): aqui aparece uma caixa com o código para confirmar.")
                         .weak(),
                 );
             }
@@ -1081,10 +1085,11 @@ impl App {
         });
     }
 
-    /// Desenha o Windows no meio e o Fedora ao lado; arrastar o Fedora muda o lado.
-    fn layout_editor(&mut self, ui: &mut egui::Ui, s: &State) -> Option<Side> {
+    /// Desenha o Windows no meio e cada computador pareado no seu lado; arrastar um muda o
+    /// lado dele (se outro já estava lá, os dois trocam). Devolve (impressão digital, lado).
+    fn layout_editor(&mut self, ui: &mut egui::Ui, s: &State) -> Option<(String, Side)> {
         let width = ui.available_width();
-        let (canvas, painter) = ui.allocate_painter(Vec2::new(width, 230.0), Sense::hover());
+        let (canvas, painter) = ui.allocate_painter(Vec2::new(width, 260.0), Sense::hover());
         let canvas = canvas.rect;
         painter.rect_filled(canvas, CornerRadius::same(8), ui.visuals().extreme_bg_color);
 
@@ -1093,24 +1098,28 @@ impl App {
             let k = max / w.max(h);
             Vec2::new(w * k, h * k)
         };
-        let win = ERect::from_center_size(canvas.center(), tile(s.local_screen, 150.0));
-        let fed_size = tile(s.peer_screen, 120.0);
+        let win = ERect::from_center_size(canvas.center(), tile(s.local_screen, 140.0));
         let gap = 10.0;
-        let place = |side: Side| -> ERect {
+        let place = |side: Side, size: Vec2| -> ERect {
             let c = win.center();
             let center = match side {
-                Side::Right => Pos2::new(win.right() + gap + fed_size.x / 2.0, c.y),
-                Side::Left => Pos2::new(win.left() - gap - fed_size.x / 2.0, c.y),
-                Side::Top => Pos2::new(c.x, win.top() - gap - fed_size.y / 2.0),
-                Side::Bottom => Pos2::new(c.x, win.bottom() + gap + fed_size.y / 2.0),
+                Side::Right => Pos2::new(win.right() + gap + size.x / 2.0, c.y),
+                Side::Left => Pos2::new(win.left() - gap - size.x / 2.0, c.y),
+                Side::Top => Pos2::new(c.x, win.top() - gap - size.y / 2.0),
+                Side::Bottom => Pos2::new(c.x, win.bottom() + gap + size.y / 2.0),
             };
-            ERect::from_center_size(center, fed_size)
+            ERect::from_center_size(center, size)
         };
+        let slot_size = tile(None, 110.0);
 
-        // Encaixes possíveis. Arrastando, o de destino fica destacado.
-        let target = self.dragging.map(|pos| nearest_side(win, pos));
+        // Encaixes livres. Arrastando, o de destino fica destacado.
+        let target = self
+            .dragging
+            .as_ref()
+            .map(|(_, pos)| nearest_side(win, *pos));
+        let taken: Vec<Side> = s.peers.iter().filter_map(|p| p.side).collect();
         for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
-            let r = place(side).intersect(canvas.shrink(2.0));
+            let r = place(side, slot_size).intersect(canvas.shrink(2.0));
             if Some(side) == target {
                 painter.rect(
                     r,
@@ -1119,7 +1128,7 @@ impl App {
                     Stroke::new(2.0, RED),
                     StrokeKind::Inside,
                 );
-            } else if side != s.side || target.is_some() {
+            } else if !taken.contains(&side) || target.is_some() {
                 painter.rect_stroke(
                     r,
                     CornerRadius::same(6),
@@ -1139,52 +1148,65 @@ impl App {
         );
         screen_label(&painter, win, "Windows", &s.name, ui.visuals().text_color());
 
-        // O Fedora, arrastável.
-        let rest = place(s.side).intersect(canvas.shrink(2.0));
-        let id = ui.scope_id().with("fedora");
-        let resp = ui.interact(rest, id, Sense::drag());
+        // Cada computador pareado, arrastável. O que está sendo arrastado vai por último (fica
+        // por cima).
         let mut chosen = None;
-        let fed = if resp.dragged() {
-            let pos = ui
-                .input(|i| i.pointer.interact_pos())
-                .unwrap_or(rest.center());
-            self.dragging = Some(pos);
-            ERect::from_center_size(pos, fed_size)
-        } else {
-            if resp.drag_stopped()
-                && let Some(pos) = self.dragging.take()
-            {
-                chosen = Some(nearest_side(win, pos));
-            }
-            rest
-        };
-        if resp.hovered() || resp.dragged() {
-            ui.ctx().set_cursor_icon(if resp.dragged() {
-                egui::CursorIcon::Grabbing
+        let mut peers: Vec<&crate::ipc::PeerInfo> = s.peers.iter().collect();
+        peers.sort_by_key(|p| {
+            self.dragging
+                .as_ref()
+                .is_some_and(|(fp, _)| fp == &p.fingerprint)
+        });
+        for peer in peers {
+            let Some(side) = peer.side else { continue };
+            let size = tile(peer.screen, 110.0);
+            let rest = place(side, size).intersect(canvas.shrink(2.0));
+            let id = ui.scope_id().with(("tela", &peer.fingerprint));
+            let resp = ui.interact(rest, id, Sense::drag());
+            let r = if resp.dragged() {
+                let pos = ui
+                    .input(|i| i.pointer.interact_pos())
+                    .unwrap_or(rest.center());
+                self.dragging = Some((peer.fingerprint.clone(), pos));
+                ERect::from_center_size(pos, size)
             } else {
-                egui::CursorIcon::Grab
-            });
+                if resp.drag_stopped()
+                    && let Some((fp, pos)) = self.dragging.take()
+                {
+                    let new = nearest_side(win, pos);
+                    if new != side {
+                        chosen = Some((fp, new));
+                    }
+                }
+                rest
+            };
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(if resp.dragged() {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+            }
+            let fill = if peer.connected {
+                RED
+            } else {
+                GRAY.gamma_multiply(0.7)
+            };
+            painter.rect(
+                r,
+                CornerRadius::same(6),
+                fill,
+                Stroke::new(1.5, fill),
+                StrokeKind::Inside,
+            );
+            let detail = match (peer.connected, peer.latency_ms) {
+                (true, Some(ms)) => format!("{ms} ms"),
+                (true, None) => "conectado".to_owned(),
+                (false, _) => "desconectado".to_owned(),
+            };
+            screen_label(&painter, r, &peer.name, &detail, Color32::WHITE);
         }
-        let connected = matches!(s.status, Status::Connected { .. });
-        let fill = if connected {
-            RED
-        } else {
-            GRAY.gamma_multiply(0.7)
-        };
-        painter.rect(
-            fed,
-            CornerRadius::same(6),
-            fill,
-            Stroke::new(1.5, fill),
-            StrokeKind::Inside,
-        );
-        let peer = match &s.status {
-            Status::Connected { peer } | Status::Pairing { peer, .. } => peer.as_str(),
-            _ => "desconectado",
-        };
-        screen_label(&painter, fed, "Fedora", peer, Color32::WHITE);
-
-        chosen.filter(|&side| side != s.side)
+        chosen
     }
 }
 

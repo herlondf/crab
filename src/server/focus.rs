@@ -9,19 +9,26 @@
 //! - Auto-repeat do Windows não é enviado: o cliente repete sozinho.
 //! - Ao devolver o foco, o servidor manda `Leave` e o cliente solta tudo que estiver apertado.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use crate::{
     config::Side,
     proto::{Msg, Rect},
 };
 
+/// Identifica a sessão de um cliente (a partir de 1).
+pub type ClientId = u64;
+/// Destino "todos os clientes" (clipboard).
+pub const ALL: ClientId = 0;
+/// Dono das teclas que só devem ser engolidas (a tecla de troca).
+const SWALLOW: ClientId = u64::MAX;
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Out {
     /// Não deixar o evento chegar ao Windows.
     pub block: bool,
-    /// Mensagens para o cliente.
-    pub msgs: Vec<Msg>,
+    /// Mensagens para os clientes, cada uma com o destino.
+    pub msgs: Vec<(ClientId, Msg)>,
     /// Pôr o cursor do Windows neste ponto.
     pub warp: Option<(i32, i32)>,
 }
@@ -39,64 +46,82 @@ impl Out {
     }
 }
 
-pub struct Focus {
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    id: ClientId,
     side: Side,
+    screen: Rect,
+}
+
+pub struct Focus {
     switch_key: u32,
     /// Área da tela do servidor (todas as telas).
     local: Rect,
-    /// Área da tela do cliente, se houver um conectado.
-    client: Option<Rect>,
-    remote: bool,
+    /// Clientes conectados, na ordem em que chegaram (a tecla de troca percorre nessa ordem).
+    clients: Vec<Slot>,
+    /// Cliente com o foco (`None`: o Windows).
+    active: Option<ClientId>,
     /// Posição do cursor no cliente.
     cursor: (f64, f64),
-    /// Onde o cursor do Windows fica parado enquanto o foco está no cliente.
+    /// Onde o cursor do Windows fica parado enquanto o foco está num cliente.
     park: (i32, i32),
-    local_keys: BTreeSet<u32>,
-    remote_keys: BTreeSet<u32>,
-    local_buttons: BTreeSet<u32>,
-    remote_buttons: BTreeSet<u32>,
+    local_keys: std::collections::BTreeSet<u32>,
+    /// Teclas apertadas fora do Windows e para quem foram.
+    remote_keys: BTreeMap<u32, ClientId>,
+    local_buttons: std::collections::BTreeSet<u32>,
+    remote_buttons: BTreeMap<u32, ClientId>,
 }
 
 impl Focus {
-    pub fn new(side: Side, switch_key: u32, local: Rect) -> Self {
+    pub fn new(switch_key: u32, local: Rect) -> Self {
         let park = (
             local.x + local.width as i32 / 2,
             local.y + local.height as i32 / 2,
         );
         Self {
-            side,
             switch_key,
             local,
-            client: None,
-            remote: false,
+            clients: Vec::new(),
+            active: None,
             cursor: (0.0, 0.0),
             park,
-            local_keys: BTreeSet::new(),
-            remote_keys: BTreeSet::new(),
-            local_buttons: BTreeSet::new(),
-            remote_buttons: BTreeSet::new(),
+            local_keys: Default::default(),
+            remote_keys: BTreeMap::new(),
+            local_buttons: Default::default(),
+            remote_buttons: BTreeMap::new(),
         }
     }
 
     pub fn is_remote(&self) -> bool {
-        self.remote
+        self.active.is_some()
     }
 
-    /// Muda o lado do cliente (pela interface). Se o foco estiver no cliente, volta antes.
-    pub fn set_side(&mut self, side: Side) -> Out {
-        let out = if self.remote {
+    /// O cliente com o foco.
+    pub fn active(&self) -> Option<ClientId> {
+        self.active
+    }
+
+    fn slot(&self, id: ClientId) -> Option<Slot> {
+        self.clients.iter().find(|s| s.id == id).copied()
+    }
+
+    /// Muda o lado de um cliente (pela interface). Se o foco estiver nele, volta antes.
+    pub fn set_side(&mut self, id: ClientId, side: Side) -> Out {
+        let out = if self.active == Some(id) {
             self.leave()
         } else {
             Out::pass()
         };
-        self.side = side;
+        if let Some(s) = self.clients.iter_mut().find(|s| s.id == id) {
+            s.side = side;
+        }
         out
     }
 
-    /// Devolve o foco ao servidor agora, se estiver no cliente (proteção: o servidor ficou
+    /// Devolve o foco ao servidor agora, se estiver num cliente (proteção: o servidor ficou
     /// sem ver o teclado).
     pub fn release(&mut self) -> Out {
-        if self.remote {
+        if self.is_remote() {
             self.leave()
         } else {
             Out::pass()
@@ -128,27 +153,60 @@ impl Focus {
         );
     }
 
-    /// Um cliente conectou (`Some`) ou caiu (`None`). Se cair com o foco nele, o foco volta.
-    pub fn set_client(&mut self, client: Option<Rect>) -> Out {
-        self.client = client;
-        if client.is_none() && self.remote {
-            let mut out = self.leave();
-            out.msgs.clear(); // não há para quem mandar
-            return out;
+    /// Um cliente conectou (`Some`, com a tela e o lado) ou saiu (`None`). Se sair com o foco
+    /// nele, o foco volta ao Windows.
+    pub fn set_client(&mut self, id: ClientId, client: Option<(Rect, Side)>) -> Out {
+        match client {
+            Some((screen, side)) => {
+                match self.clients.iter_mut().find(|s| s.id == id) {
+                    Some(s) => {
+                        s.screen = screen;
+                        s.side = side;
+                    }
+                    None => self.clients.push(Slot { id, side, screen }),
+                }
+                Out::pass()
+            }
+            None => {
+                self.clients.retain(|s| s.id != id);
+                if self.active == Some(id) {
+                    let mut out = self.leave();
+                    out.msgs.clear(); // não há para quem mandar
+                    return out;
+                }
+                Out::pass()
+            }
         }
-        Out::pass()
+    }
+
+    /// O próximo na volta da tecla de troca: Windows → clientes na ordem → Windows.
+    fn next_after(&self, current: Option<ClientId>) -> Option<ClientId> {
+        match current {
+            None => self.clients.first().map(|s| s.id),
+            Some(id) => {
+                let i = self.clients.iter().position(|s| s.id == id)?;
+                self.clients.get(i + 1).map(|s| s.id)
+            }
+        }
     }
 
     pub fn key(&mut self, code: u32, pressed: bool) -> Out {
-        if code == self.switch_key && self.client.is_some() {
-            if pressed && !self.local_keys.contains(&code) && !self.remote_keys.contains(&code) {
+        if code == self.switch_key && !self.clients.is_empty() {
+            if pressed && !self.local_keys.contains(&code) && !self.remote_keys.contains_key(&code)
+            {
                 // Marca para engolir o auto-repeat e o soltar desta tecla.
-                self.remote_keys.insert(code);
-                let mut out = if self.remote {
+                self.remote_keys.insert(code, SWALLOW);
+                let next = self.next_after(self.active);
+                let mut out = if self.is_remote() {
                     self.leave()
                 } else {
-                    self.enter_center()
+                    Out::pass()
                 };
+                if let Some(next) = next {
+                    let enter = self.enter_center(next);
+                    out.msgs.extend(enter.msgs);
+                    out.warp = enter.warp;
+                }
                 out.block = true;
                 return out;
             }
@@ -159,27 +217,33 @@ impl Focus {
         }
 
         if self.local_keys.contains(&code) {
-            // Apertada antes de o foco ir para o cliente: fica com o Windows até soltar.
+            // Apertada antes de o foco ir para um cliente: fica com o Windows até soltar.
             if !pressed {
                 self.local_keys.remove(&code);
             }
             return Out::pass();
         }
 
-        if self.remote {
+        if let Some(active) = self.active {
             let mut out = Out::block();
             if pressed {
-                if self.remote_keys.insert(code) {
-                    out.msgs.push(Msg::Key { code, pressed });
+                if let std::collections::btree_map::Entry::Vacant(e) = self.remote_keys.entry(code)
+                {
+                    e.insert(active);
+                    out.msgs.push((active, Msg::Key { code, pressed }));
                 }
-            } else if self.remote_keys.remove(&code) {
-                out.msgs.push(Msg::Key { code, pressed });
+            } else if let Some(owner) = self.remote_keys.remove(&code) {
+                // Só quem recebeu o apertar recebe o soltar (os outros já soltaram tudo no
+                // `Leave`).
+                if owner == active {
+                    out.msgs.push((active, Msg::Key { code, pressed }));
+                }
             }
             return out;
         }
 
-        if !pressed && self.remote_keys.remove(&code) {
-            // Apertada no cliente e solta depois de o foco voltar: o cliente já soltou.
+        if !pressed && self.remote_keys.remove(&code).is_some() {
+            // Apertada num cliente e solta depois de o foco voltar: o cliente já soltou.
             return Out::block();
         }
         if pressed {
@@ -195,19 +259,23 @@ impl Focus {
             }
             return Out::pass();
         }
-        if self.remote {
+        if let Some(active) = self.active {
             let mut out = Out::block();
-            let changed = if pressed {
-                self.remote_buttons.insert(code)
-            } else {
-                self.remote_buttons.remove(&code)
-            };
-            if changed {
-                out.msgs.push(Msg::Button { code, pressed });
+            if pressed {
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    self.remote_buttons.entry(code)
+                {
+                    e.insert(active);
+                    out.msgs.push((active, Msg::Button { code, pressed }));
+                }
+            } else if let Some(owner) = self.remote_buttons.remove(&code)
+                && owner == active
+            {
+                out.msgs.push((active, Msg::Button { code, pressed }));
             }
             return out;
         }
-        if !pressed && self.remote_buttons.remove(&code) {
+        if !pressed && self.remote_buttons.remove(&code).is_some() {
             return Out::block();
         }
         if pressed {
@@ -217,56 +285,57 @@ impl Focus {
     }
 
     pub fn wheel(&mut self, dx: i32, dy: i32) -> Out {
-        if !self.remote {
+        let Some(active) = self.active else {
             return Out::pass();
-        }
+        };
         let mut out = Out::block();
-        out.msgs.push(Msg::Scroll { dx, dy });
+        out.msgs.push((active, Msg::Scroll { dx, dy }));
         out
     }
 
     /// Movimento do mouse: `(x, y)` é para onde o cursor do Windows iria.
     pub fn motion(&mut self, x: i32, y: i32) -> Out {
-        if self.remote {
+        if self.is_remote() {
             return self.motion_remote(x, y);
         }
-        let Some(client) = self.client else {
+        if self.clients.is_empty() {
             return Out::pass();
-        };
+        }
         // Arrastando algo: não troca de máquina.
         if !self.local_buttons.is_empty() {
             return Out::pass();
         }
         let l = self.local;
-        let at_edge = match self.side {
+        let hit = |side: Side| match side {
             Side::Right => x >= l.right() - 1,
             Side::Left => x <= l.x,
             Side::Bottom => y >= l.bottom() - 1,
             Side::Top => y <= l.y,
         };
-        if !at_edge {
+        let Some(slot) = self.clients.iter().find(|s| hit(s.side)).copied() else {
             return Out::pass();
-        }
+        };
         // Mesma fração ao longo da borda, do outro lado.
         let fx = frac(x, l.x, l.width);
         let fy = frac(y, l.y, l.height);
-        let c = client;
-        let (cx, cy) = match self.side {
+        let c = slot.screen;
+        let (cx, cy) = match slot.side {
             Side::Right => (c.x as f64 + 1.0, c.y as f64 + fy * c.height as f64),
             Side::Left => (c.right() as f64 - 2.0, c.y as f64 + fy * c.height as f64),
             Side::Bottom => (c.x as f64 + fx * c.width as f64, c.y as f64 + 1.0),
             Side::Top => (c.x as f64 + fx * c.width as f64, c.bottom() as f64 - 2.0),
         };
-        let mut out = self.enter(cx, cy);
+        let mut out = self.enter(slot.id, cx, cy);
         out.block = true;
         out
     }
 
     fn motion_remote(&mut self, x: i32, y: i32) -> Out {
         let mut out = Out::block();
-        let Some(c) = self.client else {
+        let Some(slot) = self.active.and_then(|id| self.slot(id)) else {
             return out;
         };
+        let c = slot.screen;
         let dx = (x - self.park.0) as f64;
         let dy = (y - self.park.1) as f64;
         if dx == 0.0 && dy == 0.0 {
@@ -276,7 +345,7 @@ impl Focus {
         let ny = self.cursor.1 + dy;
 
         // Passou da borda de volta?
-        let back = match self.side {
+        let back = match slot.side {
             Side::Right => nx < c.x as f64,
             Side::Left => nx >= c.right() as f64,
             Side::Bottom => ny < c.y as f64,
@@ -286,7 +355,7 @@ impl Focus {
             let fx = frac_f(self.cursor.0, c.x, c.width);
             let fy = frac_f(self.cursor.1, c.y, c.height);
             let l = self.local;
-            let pos = match self.side {
+            let pos = match slot.side {
                 Side::Right => (l.right() - 2, l.y + (fy * l.height as f64) as i32),
                 Side::Left => (l.x + 1, l.y + (fy * l.height as f64) as i32),
                 Side::Bottom => (l.x + (fx * l.width as f64) as i32, l.bottom() - 2),
@@ -301,30 +370,35 @@ impl Focus {
             nx.clamp(c.x as f64, (c.right() - 1) as f64),
             ny.clamp(c.y as f64, (c.bottom() - 1) as f64),
         );
-        out.msgs.push(Msg::Motion {
-            x: self.cursor.0,
-            y: self.cursor.1,
-        });
+        out.msgs.push((
+            slot.id,
+            Msg::Motion {
+                x: self.cursor.0,
+                y: self.cursor.1,
+            },
+        ));
         out.warp = Some(self.park);
         out
     }
 
-    fn enter_center(&mut self) -> Out {
-        let Some(c) = self.client else {
+    fn enter_center(&mut self, id: ClientId) -> Out {
+        let Some(slot) = self.slot(id) else {
             return Out::pass();
         };
+        let c = slot.screen;
         self.enter(
+            id,
             c.x as f64 + c.width as f64 / 2.0,
             c.y as f64 + c.height as f64 / 2.0,
         )
     }
 
-    fn enter(&mut self, x: f64, y: f64) -> Out {
-        self.remote = true;
+    fn enter(&mut self, id: ClientId, x: f64, y: f64) -> Out {
+        self.active = Some(id);
         self.cursor = (x, y);
         Out {
             block: false,
-            msgs: vec![Msg::Enter { x, y }],
+            msgs: vec![(id, Msg::Enter { x, y })],
             warp: Some(self.park),
         }
     }
@@ -335,10 +409,14 @@ impl Focus {
     }
 
     fn leave_to(&mut self, pos: (i32, i32)) -> Out {
-        self.remote = false;
+        let msgs = self
+            .active
+            .take()
+            .map(|id| vec![(id, Msg::Leave)])
+            .unwrap_or_default();
         Out {
             block: false,
-            msgs: vec![Msg::Leave],
+            msgs,
             warp: Some(pos),
         }
     }
@@ -370,15 +448,23 @@ mod tests {
         height: 1080,
     };
 
+    const A: ClientId = 1;
+    const B: ClientId = 2;
+
     fn focus() -> Focus {
-        let mut f = Focus::new(Side::Right, KEY_SCROLLLOCK, LOCAL);
-        f.set_client(Some(CLIENT));
+        let mut f = Focus::new(KEY_SCROLLLOCK, LOCAL);
+        f.set_client(A, Some((CLIENT, Side::Right)));
         f
+    }
+
+    /// As mensagens, sem o destino (tudo para o cliente A nestes testes).
+    fn m(out: &Out) -> Vec<Msg> {
+        out.msgs.iter().map(|(_, m)| m.clone()).collect()
     }
 
     #[test]
     fn sem_cliente_nada_muda() {
-        let mut f = Focus::new(Side::Right, KEY_SCROLLLOCK, LOCAL);
+        let mut f = Focus::new(KEY_SCROLLLOCK, LOCAL);
         assert_eq!(f.motion(2559, 100), Out::pass());
         assert_eq!(f.key(KEY_SCROLLLOCK, true), Out::pass());
         assert!(!f.is_remote());
@@ -392,7 +478,7 @@ mod tests {
         assert!(f.is_remote());
         assert!(out.block);
         assert_eq!(out.warp, Some((1280, 720)));
-        assert_eq!(out.msgs, vec![Msg::Enter { x: 1.0, y: 540.0 }]);
+        assert_eq!(m(&out), vec![Msg::Enter { x: 1.0, y: 540.0 }]);
     }
 
     #[test]
@@ -402,15 +488,15 @@ mod tests {
         // 10 px para a direita a partir do ponto parado.
         let out = f.motion(1290, 720);
         assert!(out.block);
-        assert_eq!(out.msgs, vec![Msg::Motion { x: 11.0, y: 540.0 }]);
+        assert_eq!(m(&out), vec![Msg::Motion { x: 11.0, y: 540.0 }]);
         assert_eq!(out.warp, Some((1280, 720)));
         // Não passa da borda de baixo do cliente.
         let out = f.motion(1280, 720 + 5000);
-        assert_eq!(out.msgs, vec![Msg::Motion { x: 11.0, y: 1079.0 }]);
+        assert_eq!(m(&out), vec![Msg::Motion { x: 11.0, y: 1079.0 }]);
         // Volta 20 px para a esquerda: sai pela borda.
         let out = f.motion(1260, 720);
         assert!(!f.is_remote());
-        assert_eq!(out.msgs, vec![Msg::Leave]);
+        assert_eq!(m(&out), vec![Msg::Leave]);
         assert_eq!(out.warp, Some((2558, 1438)));
     }
 
@@ -431,7 +517,7 @@ mod tests {
         assert!(f.is_remote());
         let first = f.key(KEY_A, true);
         assert_eq!(
-            first.msgs,
+            m(&first),
             vec![Msg::Key {
                 code: KEY_A,
                 pressed: true
@@ -444,7 +530,7 @@ mod tests {
             assert!(repeat.msgs.is_empty());
         }
         assert_eq!(
-            f.key(KEY_A, false).msgs,
+            m(&f.key(KEY_A, false)),
             vec![Msg::Key {
                 code: KEY_A,
                 pressed: false
@@ -457,11 +543,11 @@ mod tests {
         let mut f = focus();
         let out = f.key(KEY_SCROLLLOCK, true);
         assert!(out.block);
-        assert_eq!(out.msgs, vec![Msg::Enter { x: 960.0, y: 540.0 }]);
+        assert_eq!(m(&out), vec![Msg::Enter { x: 960.0, y: 540.0 }]);
         assert!(f.key(KEY_SCROLLLOCK, true).block); // repeat
         assert!(f.key(KEY_SCROLLLOCK, false).block);
         let out = f.key(KEY_SCROLLLOCK, true);
-        assert_eq!(out.msgs, vec![Msg::Leave]);
+        assert_eq!(m(&out), vec![Msg::Leave]);
         assert!(!f.is_remote());
         assert!(f.key(KEY_SCROLLLOCK, false).block);
     }
@@ -488,7 +574,7 @@ mod tests {
         f.key(KEY_LEFTCTRL, true);
         // Foco volta com o Ctrl ainda apertado.
         let out = f.key(KEY_SCROLLLOCK, true);
-        assert_eq!(out.msgs, vec![Msg::Leave]); // o cliente solta tudo
+        assert_eq!(m(&out), vec![Msg::Leave]); // o cliente solta tudo
         f.key(KEY_SCROLLLOCK, false);
         let out = f.key(KEY_LEFTCTRL, false);
         assert!(out.block);
@@ -499,7 +585,7 @@ mod tests {
     fn cliente_cai_com_o_foco_nele() {
         let mut f = focus();
         f.motion(2559, 100);
-        let out = f.set_client(None);
+        let out = f.set_client(A, None);
         assert!(!f.is_remote());
         assert!(out.msgs.is_empty());
         assert!(out.warp.is_some());
@@ -511,15 +597,15 @@ mod tests {
         let mut f = focus();
         assert_eq!(f.wheel(0, 120), Out::pass());
         f.key(KEY_SCROLLLOCK, true);
-        assert_eq!(f.wheel(0, 120).msgs, vec![Msg::Scroll { dx: 0, dy: 120 }]);
+        assert_eq!(m(&f.wheel(0, 120)), vec![Msg::Scroll { dx: 0, dy: 120 }]);
     }
 
     #[test]
     fn mudar_o_lado_com_o_foco_no_cliente_devolve_o_foco() {
         let mut f = focus();
         f.motion(2559, 100);
-        let out = f.set_side(Side::Left);
-        assert_eq!(out.msgs, vec![Msg::Leave]);
+        let out = f.set_side(A, Side::Left);
+        assert_eq!(m(&out), vec![Msg::Leave]);
         assert!(!f.is_remote());
         // Agora a borda direita não leva mais ao cliente; a esquerda leva.
         assert_eq!(f.motion(2559, 100), Out::pass());
@@ -547,12 +633,77 @@ mod tests {
 
     #[test]
     fn cliente_a_esquerda() {
-        let mut f = Focus::new(Side::Left, KEY_SCROLLLOCK, LOCAL);
-        f.set_client(Some(CLIENT));
+        let mut f = Focus::new(KEY_SCROLLLOCK, LOCAL);
+        f.set_client(A, Some((CLIENT, Side::Left)));
         let out = f.motion(0, 0);
-        assert_eq!(out.msgs, vec![Msg::Enter { x: 1918.0, y: 0.0 }]);
+        assert_eq!(m(&out), vec![Msg::Enter { x: 1918.0, y: 0.0 }]);
         let out = f.motion(1280 + 5, 720);
-        assert_eq!(out.msgs, vec![Msg::Leave]);
+        assert_eq!(m(&out), vec![Msg::Leave]);
         assert_eq!(out.warp, Some((1, 0)));
+    }
+
+    #[test]
+    fn dois_clientes_cada_um_numa_borda() {
+        let mut f = focus();
+        f.set_client(B, Some((CLIENT, Side::Left)));
+        let out = f.motion(0, 720);
+        assert_eq!(
+            out.msgs,
+            vec![(
+                B,
+                Msg::Enter {
+                    x: 1918.0,
+                    y: 540.0
+                }
+            )]
+        );
+        assert_eq!(f.active(), Some(B));
+        // Volta pela borda direita do B (do lado do Windows).
+        let out = f.motion(1280 + 5, 720);
+        assert_eq!(out.msgs, vec![(B, Msg::Leave)]);
+        // A direita leva ao A.
+        let out = f.motion(2559, 720);
+        assert_eq!(out.msgs, vec![(A, Msg::Enter { x: 1.0, y: 540.0 })]);
+    }
+
+    #[test]
+    fn tecla_de_troca_percorre_todos_e_volta_ao_windows() {
+        let mut f = focus();
+        f.set_client(B, Some((CLIENT, Side::Left)));
+        let out = f.key(KEY_SCROLLLOCK, true);
+        assert_eq!(out.msgs, vec![(A, Msg::Enter { x: 960.0, y: 540.0 })]);
+        f.key(KEY_SCROLLLOCK, false);
+        let out = f.key(KEY_SCROLLLOCK, true);
+        assert_eq!(
+            out.msgs,
+            vec![(A, Msg::Leave), (B, Msg::Enter { x: 960.0, y: 540.0 })]
+        );
+        f.key(KEY_SCROLLLOCK, false);
+        let out = f.key(KEY_SCROLLLOCK, true);
+        assert_eq!(out.msgs, vec![(B, Msg::Leave)]);
+        assert!(!f.is_remote());
+    }
+
+    #[test]
+    fn tecla_solta_depois_de_trocar_de_cliente_nao_vai_ao_outro() {
+        let mut f = focus();
+        f.set_client(B, Some((CLIENT, Side::Left)));
+        f.key(KEY_SCROLLLOCK, true);
+        f.key(KEY_SCROLLLOCK, false);
+        f.key(KEY_LEFTCTRL, true); // no A
+        f.key(KEY_SCROLLLOCK, true); // vai ao B com o Ctrl apertado
+        f.key(KEY_SCROLLLOCK, false);
+        let out = f.key(KEY_LEFTCTRL, false);
+        assert!(out.block);
+        assert!(out.msgs.is_empty()); // o A já soltou no Leave; o B nunca viu
+    }
+
+    #[test]
+    fn cliente_que_sai_sem_foco_nao_mexe_no_foco() {
+        let mut f = focus();
+        f.set_client(B, Some((CLIENT, Side::Left)));
+        f.motion(2559, 100);
+        assert_eq!(f.set_client(B, None), Out::pass());
+        assert_eq!(f.active(), Some(A));
     }
 }
