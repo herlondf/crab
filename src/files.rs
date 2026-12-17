@@ -93,9 +93,14 @@ struct LocalOffer {
     authorized: bool,
 }
 
+/// Um computador do outro lado (no cliente, o servidor é sempre o 1).
+pub type PeerId = u64;
+
 /// O que o outro lado copiou.
 #[derive(Debug, Clone)]
 pub struct RemoteOffer {
+    /// Quem copiou.
+    pub from: PeerId,
     pub id: u64,
     pub names: Vec<String>,
     pub total: u64,
@@ -112,38 +117,79 @@ enum Latest {
 static LOCAL: Mutex<Option<LocalOffer>> = Mutex::new(None);
 static REMOTE: Mutex<Option<RemoteOffer>> = Mutex::new(None);
 static LATEST: Mutex<Latest> = Mutex::new(Latest::Other);
-/// Para onde vão as mensagens ao outro lado (o canal da sessão).
-static OUTBOX: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Msg>>> = Mutex::new(None);
-/// O outro lado entende arquivos.
-static PEER_OK: AtomicBool = AtomicBool::new(false);
+/// Para onde vão as mensagens ao outro lado.
+enum Outbox {
+    /// Cliente: tudo vai para o servidor.
+    Single(tokio::sync::mpsc::UnboundedSender<Msg>),
+    /// Servidor: cada mensagem com o cliente de destino.
+    Many(tokio::sync::mpsc::UnboundedSender<(PeerId, Msg)>),
+}
+static OUTBOX: Mutex<Option<Outbox>> = Mutex::new(None);
+/// Quem do outro lado entende arquivos, com o nome.
+static PEERS: Mutex<std::collections::BTreeMap<PeerId, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+/// Servidor: o último cliente com o foco (destino do "Enviar arquivos…").
+static LAST_FOCUS: Mutex<Option<PeerId>> = Mutex::new(None);
 
-/// Chamar de dentro do runtime.
+/// Cliente: o canal para o servidor. Chamar de dentro do runtime.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn set_outbox(tx: tokio::sync::mpsc::UnboundedSender<Msg>) {
-    *OUTBOX.lock().unwrap() = Some(tx);
+    *OUTBOX.lock().unwrap() = Some(Outbox::Single(tx));
+    remember_runtime();
+}
+
+/// Servidor: o canal da captura (cada mensagem com o destino). Chamar de dentro do runtime.
+pub fn set_outbox_many(tx: tokio::sync::mpsc::UnboundedSender<(PeerId, Msg)>) {
+    *OUTBOX.lock().unwrap() = Some(Outbox::Many(tx));
+    remember_runtime();
+}
+
+fn remember_runtime() {
     if let Ok(h) = tokio::runtime::Handle::try_current() {
         let _ = RUNTIME.set(h);
     }
 }
 
-static PEER_NAME: Mutex<String> = Mutex::new(String::new());
 static RUNTIME: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
 
-/// O outro lado conectou e entende arquivos (`Some(nome)`), ou saiu.
-pub fn set_peer(name: Option<&str>) {
-    PEER_OK.store(name.is_some(), Ordering::SeqCst);
+/// Um computador do outro lado conectou e entende arquivos (`Some(nome)`), ou saiu.
+pub fn set_peer(id: PeerId, name: Option<&str>) {
+    let mut peers = PEERS.lock().unwrap();
     match name {
-        Some(n) => *PEER_NAME.lock().unwrap() = n.to_owned(),
-        None => *REMOTE.lock().unwrap() = None,
+        Some(n) => {
+            peers.insert(id, n.to_owned());
+        }
+        None => {
+            peers.remove(&id);
+            let mut remote = REMOTE.lock().unwrap();
+            if remote.as_ref().is_some_and(|o| o.from == id) {
+                *remote = None;
+            }
+        }
     }
 }
 
 #[cfg(test)]
 fn set_peer_supports(ok: bool) {
-    set_peer(ok.then_some("teste"));
+    set_peer(1, ok.then_some("teste"));
 }
 
-pub fn peer_name() -> String {
-    PEER_NAME.lock().unwrap().clone()
+pub fn peer_name(id: PeerId) -> String {
+    PEERS.lock().unwrap().get(&id).cloned().unwrap_or_default()
+}
+
+/// Servidor: o foco foi para este cliente.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn note_focus(id: PeerId) {
+    *LAST_FOCUS.lock().unwrap() = Some(id);
+}
+
+/// Servidor: para quem vai o "Enviar arquivos…": o último com o foco, senão o primeiro.
+fn send_target() -> Option<PeerId> {
+    let peers = PEERS.lock().unwrap();
+    let last = *LAST_FOCUS.lock().unwrap();
+    last.filter(|id| peers.contains_key(id))
+        .or_else(|| peers.keys().next().copied())
 }
 
 /// Roda no runtime do Crab (de qualquer thread, inclusive do hook).
@@ -173,19 +219,30 @@ fn retryable(err: &anyhow::Error) -> bool {
 }
 
 pub fn peer_supports() -> bool {
-    PEER_OK.load(Ordering::SeqCst)
+    !PEERS.lock().unwrap().is_empty()
 }
 
-/// Manda ao outro lado (se ele entende arquivos). `false` se não deu.
-pub fn send_msg(msg: Msg) -> bool {
-    if !peer_supports() {
+/// Manda a um computador do outro lado (`None`: a todos os que entendem arquivos). `false`
+/// se não deu.
+pub fn send_msg(to: Option<PeerId>, msg: Msg) -> bool {
+    let peers: Vec<PeerId> = {
+        let known = PEERS.lock().unwrap();
+        match to {
+            Some(id) if known.contains_key(&id) => vec![id],
+            Some(_) => Vec::new(),
+            None => known.keys().copied().collect(),
+        }
+    };
+    if peers.is_empty() {
         return false;
     }
-    OUTBOX
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|tx| tx.send(msg).is_ok())
+    match OUTBOX.lock().unwrap().as_ref() {
+        Some(Outbox::Single(tx)) => tx.send(msg).is_ok(),
+        Some(Outbox::Many(tx)) => peers
+            .into_iter()
+            .all(|id| tx.send((id, msg.clone())).is_ok()),
+        None => false,
+    }
 }
 
 fn new_id() -> u64 {
@@ -233,13 +290,18 @@ pub fn offer_local(paths: Vec<PathBuf>) -> Msg {
     Msg::FilesOffer { id, names, total }
 }
 
-/// Arquivos copiados no outro lado.
-pub fn offer_remote(id: u64, names: Vec<String>, total: u64) {
+/// Arquivos copiados no outro lado (`from`).
+pub fn offer_remote(from: PeerId, id: u64, names: Vec<String>, total: u64) {
     info!(
         itens = names.len(),
         total, "arquivos copiados no outro computador"
     );
-    *REMOTE.lock().unwrap() = Some(RemoteOffer { id, names, total });
+    *REMOTE.lock().unwrap() = Some(RemoteOffer {
+        from,
+        id,
+        names,
+        total,
+    });
     *LATEST.lock().unwrap() = Latest::RemoteFiles(id);
 }
 
@@ -272,8 +334,8 @@ pub fn paste_action(remote_focus: bool) -> Paste {
     }
 }
 
-/// Deixa o outro lado buscar a oferta local `id` (e avisa para ele perguntar onde salvar).
-pub fn authorize_and_paste(id: u64) {
+/// Deixa o computador `to` buscar a oferta local `id` (e avisa para ele perguntar onde salvar).
+pub fn authorize_and_paste(id: u64, to: PeerId) {
     let offer = LOCAL
         .lock()
         .unwrap()
@@ -285,8 +347,8 @@ pub fn authorize_and_paste(id: u64) {
         });
     // A oferta vai de novo: o outro lado pode ter conectado depois da cópia.
     if let Some((names, total)) = offer {
-        send_msg(Msg::FilesOffer { id, names, total });
-        send_msg(Msg::PasteFiles { id });
+        send_msg(Some(to), Msg::FilesOffer { id, names, total });
+        send_msg(Some(to), Msg::PasteFiles { id });
     }
 }
 
@@ -305,19 +367,19 @@ pub fn send_paths(paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
-    if !peer_supports() {
+    let Some(to) = send_target() else {
         warn!(
             "o outro computador não está conectado ou não recebe arquivos (atualize o Crab dele)"
         );
         return;
-    }
+    };
     let msg = offer_local(paths);
     let Msg::FilesOffer { id, .. } = &msg else {
         unreachable!()
     };
     let id = *id;
-    send_msg(msg);
-    authorize_and_paste(id);
+    send_msg(None, msg);
+    authorize_and_paste(id, to);
 }
 
 // ------------------------------------------------------------------ andamento, para a janela
@@ -332,6 +394,8 @@ pub enum TransferState {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransferView {
+    /// Número da transferência (cresce a cada uma; `crab enviar` acompanha a sua por ele).
+    pub seq: u64,
     /// Enviando (`true`) ou recebendo.
     pub sending: bool,
     /// Arquivo atual.
@@ -371,7 +435,9 @@ fn cancelled() -> bool {
 fn begin(sending: bool, dest: Option<&Path>) {
     CANCEL.store(false, Ordering::SeqCst);
     *STARTED.lock().unwrap() = Some(Instant::now());
+    let seq = TRANSFER.lock().unwrap().as_ref().map_or(1, |v| v.seq + 1);
     *TRANSFER.lock().unwrap() = Some(TransferView {
+        seq,
         sending,
         current: String::new(),
         done: 0,
@@ -906,7 +972,7 @@ where
         warn!("já há uma cópia de arquivos em andamento");
         return;
     }
-    let Some(dest) = destination(&offer.names, offer.total, &peer_name()).await else {
+    let Some(dest) = destination(&offer.names, offer.total, &peer_name(offer.from)).await else {
         return;
     };
     begin(false, Some(&dest));
@@ -985,7 +1051,7 @@ pub async fn receive_here(id: u64) {
         warn!("já há uma cópia de arquivos em andamento");
         return;
     }
-    let Some(dest) = destination(&offer.names, offer.total, &peer_name()).await else {
+    let Some(dest) = destination(&offer.names, offer.total, &peer_name(offer.from)).await else {
         return;
     };
     begin(false, Some(&dest));
@@ -996,7 +1062,7 @@ pub async fn receive_here(id: u64) {
         failures: 0,
         generation,
     });
-    send_msg(Msg::Pull { id });
+    send_msg(Some(offer.from), Msg::Pull { id });
     watchdog(generation);
 }
 
@@ -1418,7 +1484,7 @@ mod tests {
         set_peer_supports(true);
         note_text();
         assert_eq!(paste_action(true), Paste::Pass);
-        offer_remote(7, vec!["x".into()], 1);
+        offer_remote(1, 7, vec!["x".into()], 1);
         assert_eq!(paste_action(false), Paste::Receive(7));
         assert_eq!(paste_action(true), Paste::Pass);
         note_text();

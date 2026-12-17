@@ -46,7 +46,7 @@ Atualizar é rodar o instalador novo; "Adicionar ou remover programas" desinstal
 regra do firewall e o início automático). Quem preferir o programa solto tem o
 `crab-windows-x86_64.zip`: extraia e rode `crab.exe install`.
 
-**No Fedora (cliente)**: extraia `crab-linux-x86_64.tar.gz` e rode
+**No Linux (cliente: Fedora, Debian...)**: extraia `crab-linux-x86_64.tar.gz` e rode
 
 ```sh
 ./crab install
@@ -122,8 +122,9 @@ troca, esquecer, log, sair). No GNOME a bandeja precisa da extensão AppIndicato
 
 | Ação | Como |
 | --- | --- |
-| Ir para o Fedora | Cursor pela borda do lado configurado (padrão: direita) ou `ScrollLock` |
-| Voltar | Cursor pela borda oposta no Fedora, ou `ScrollLock` |
+| Ir para outro computador | Cursor pela borda do lado dele ou `ScrollLock` |
+| Voltar | Cursor pela borda oposta no outro computador, ou `ScrollLock` |
+| Vários computadores | Cada um fica num lado do Windows (direita, esquerda, em cima, embaixo): arraste-os em **Disposição das telas**. O `ScrollLock` passa por todos, na ordem em que conectaram, e volta ao Windows |
 | Copiar e colar | Normal. Texto copiado num lado fica disponível no outro |
 | Copiar arquivos | Copie arquivos ou pastas (Explorer, Dolphin) e aperte `Ctrl+V` no outro computador. Ele pergunta onde salvar e copia. Também dá pelo **Enviar arquivos…** da janela e da bandeja, ou por `crab enviar` |
 
@@ -206,7 +207,10 @@ save_dir = "C:\\Users\\voce\\Downloads" # pasta fixa para os recebidos (sem ela,
 - Colar arquivos é pelo teclado (`Ctrl+V`); o "Colar" do menu do botão direito cola só o que
   já estava no clipboard daquele computador. Arrastar de uma tela para a outra ainda não dá.
 - O cliente foi testado no KDE Plasma 6.8. O GNOME tem os mesmos portais (RemoteDesktop com
-  `ConnectToEIS` e Clipboard), mas ainda não foi testado.
+  `ConnectToEIS` e Clipboard; GNOME 46 ou mais novo, como no Debian 13), mas ainda não foi
+  testado. A bandeja no GNOME precisa da extensão AppIndicator.
+- Até quatro computadores além do Windows, um em cada lado. Um computador encostado em outro
+  (o Debian à direita do Fedora) ainda não dá.
 - No Wayland, o texto que o Crab põe no clipboard some se o cliente fechar (o dono do clipboard
   é o processo). Como serviço, ele fica rodando.
 

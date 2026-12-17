@@ -13,8 +13,9 @@ use std::{
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
-use super::Platform;
+use super::{ClientId, Platform};
 use crate::{
+    config::Side,
     keymap::ev::*,
     proto::{Msg, Rect},
 };
@@ -22,33 +23,37 @@ use crate::{
 pub const ABNT2_TEST: &str = "ação, pão, über, à, 1/2?";
 
 pub struct Demo {
-    tx: mpsc::UnboundedSender<Msg>,
+    tx: mpsc::UnboundedSender<(ClientId, Msg)>,
     text: String,
     auto_accept: bool,
-    script: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    scripts: Mutex<std::collections::BTreeMap<ClientId, tokio::task::JoinHandle<()>>>,
 }
 
 impl Demo {
-    pub fn new(tx: mpsc::UnboundedSender<Msg>, text: String, auto_accept: bool) -> Self {
+    pub fn new(
+        tx: mpsc::UnboundedSender<(ClientId, Msg)>,
+        text: String,
+        auto_accept: bool,
+    ) -> Self {
         Self {
             tx,
             text,
             auto_accept,
-            script: Mutex::new(None),
+            scripts: Mutex::new(Default::default()),
         }
     }
 }
 
 impl Platform for Demo {
-    fn set_client(&self, screen: Option<Rect>) {
-        let mut script = self.script.lock().unwrap();
-        if let Some(old) = script.take() {
+    fn set_client(&self, id: ClientId, client: Option<(Rect, Side)>) {
+        let mut scripts = self.scripts.lock().unwrap();
+        if let Some(old) = scripts.remove(&id) {
             old.abort();
         }
-        if let Some(screen) = screen {
+        if let Some((screen, _)) = client {
             let tx = self.tx.clone();
             let text = self.text.clone();
-            *script = Some(tokio::spawn(run_script(tx, screen, text)));
+            scripts.insert(id, tokio::spawn(run_script(tx, id, screen, text)));
         }
     }
 
@@ -69,9 +74,14 @@ impl Platform for Demo {
     }
 }
 
-async fn run_script(tx: mpsc::UnboundedSender<Msg>, screen: Rect, text: String) {
+async fn run_script(
+    tx: mpsc::UnboundedSender<(ClientId, Msg)>,
+    id: ClientId,
+    screen: Rect,
+    text: String,
+) {
     let send = |m: Msg| {
-        let _ = tx.send(m);
+        let _ = tx.send((id, m));
     };
     let pause = |ms| tokio::time::sleep(Duration::from_millis(ms));
 

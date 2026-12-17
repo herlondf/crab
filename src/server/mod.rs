@@ -16,6 +16,7 @@ pub mod tray;
 pub mod windows;
 
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -62,9 +63,11 @@ const MOTION_EVERY: Duration = Duration::from_millis(4);
 /// juntam) em vez de fazer fila no kernel.
 const SEND_BUFFER: usize = 32 * 1024;
 
+pub use focus::{ALL, ClientId};
+
 pub trait Platform: Send + Sync + 'static {
-    /// Um cliente começou a sessão (`Some`, com a tela dele) ou saiu (`None`).
-    fn set_client(&self, screen: Option<Rect>);
+    /// Um cliente começou a sessão (`Some`, com a tela e o lado dele) ou saiu (`None`).
+    fn set_client(&self, id: ClientId, client: Option<(Rect, Side)>);
     /// Texto do clipboard que veio do cliente.
     fn set_clipboard(&self, text: String);
     /// Pergunta ao usuário se aceita o pareamento. Pode bloquear.
@@ -81,24 +84,24 @@ pub struct Control {
     /// Placa de rede usada.
     interface: Mutex<String>,
     name: Mutex<String>,
-    /// Lado do cliente e tecla de troca em uso (a interface muda na hora).
-    side: Mutex<Side>,
+    /// Lado do primeiro cliente (padrão do config.toml) e tecla de troca em uso.
+    default_side: Side,
     switch_key: Mutex<String>,
-    /// Sessão atual: id, nome e impressão digital do cliente, e como encerrá-la.
-    current: Mutex<Option<Current>>,
+    /// Clientes conectados: nome, impressão digital, tela, lado e como encerrar a sessão.
+    clients: Mutex<BTreeMap<ClientId, Current>>,
     /// Resposta da janela ao pareamento em andamento.
     pair_answer: Mutex<Option<oneshot::Sender<bool>>>,
-    /// Tempo de ida e volta até o cliente.
-    latency: proto::Latency,
     /// Histórico e teste da rede.
     net: crate::net::NetStats,
 }
 
 struct Current {
-    id: u64,
     name: String,
     fingerprint: String,
     screen: Rect,
+    side: Side,
+    /// Tempo de ida e volta até este cliente.
+    latency: Arc<proto::Latency>,
     cancel: oneshot::Sender<()>,
 }
 
@@ -109,11 +112,10 @@ impl Control {
             addr: Mutex::new(String::new()),
             interface: Mutex::new(String::new()),
             name: Mutex::new(cfg.name.clone().unwrap_or_else(config::hostname)),
-            side: Mutex::new(cfg.client_side),
+            default_side: cfg.client_side,
             switch_key: Mutex::new(cfg.switch_key.clone()),
-            current: Mutex::new(None),
+            clients: Mutex::new(BTreeMap::new()),
             pair_answer: Mutex::new(None),
-            latency: Default::default(),
             net: Default::default(),
         })
     }
@@ -122,9 +124,60 @@ impl Control {
         self.status.subscribe()
     }
 
-    #[cfg_attr(not(windows), allow(dead_code))] // a bandeja do servidor é só do Windows
+    /// O primeiro cliente (o conectado há mais tempo, senão o primeiro pareado).
+    fn first_client(&self) -> Option<(String, Side)> {
+        if let Some(c) = self.clients.lock().unwrap().values().next() {
+            return Some((c.fingerprint.clone(), c.side));
+        }
+        let peers = Peers::load().ok()?;
+        let p = peers.clients.first()?;
+        Some((p.fingerprint.clone(), p.side.unwrap_or(self.default_side)))
+    }
+
+    /// Lado do primeiro cliente (a bandeja mostra só esse).
     pub fn side(&self) -> Side {
-        *self.side.lock().unwrap()
+        self.first_client().map_or(self.default_side, |(_, s)| s)
+    }
+
+    /// O lado de um cliente: o guardado no pareamento ou o primeiro livre (e guarda).
+    fn side_for(&self, fingerprint: &str) -> Side {
+        let mut peers = Peers::load().unwrap_or_default();
+        if let Some(side) = peers.client(fingerprint).and_then(|p| p.side) {
+            return side;
+        }
+        let used: Vec<Side> = self
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .map(|c| c.side)
+            .chain(
+                peers
+                    .clients
+                    .iter()
+                    .filter(|p| p.fingerprint != fingerprint)
+                    .filter_map(|p| p.side),
+            )
+            .collect();
+        let side = [
+            self.default_side,
+            Side::Right,
+            Side::Left,
+            Side::Top,
+            Side::Bottom,
+        ]
+        .into_iter()
+        .find(|s| !used.contains(s))
+        .unwrap_or(self.default_side);
+        if let Some(p) = peers
+            .clients
+            .iter_mut()
+            .find(|p| p.fingerprint == fingerprint)
+        {
+            p.side = Some(side);
+            let _ = peers.save();
+        }
+        side
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -132,13 +185,47 @@ impl Control {
         self.switch_key.lock().unwrap().clone()
     }
 
-    /// Muda o lado do cliente na hora e grava no config.toml.
+    /// Muda o lado do primeiro cliente (bandeja e janela antiga).
     pub fn set_side(&self, side: Side) {
-        *self.side.lock().unwrap() = side;
-        #[cfg(windows)]
-        windows::set_side(side);
-        config::update(|c| c.server.client_side = side);
-        info!(?side, "lado do cliente mudado");
+        if let Some((fp, _)) = self.first_client() {
+            self.set_peer_side(&fp, side);
+        }
+    }
+
+    /// Muda o lado de um cliente na hora e grava no pareamento dele. Se outro cliente estava
+    /// nesse lado, os dois trocam de lugar.
+    pub fn set_peer_side(&self, fingerprint: &str, side: Side) {
+        let Ok(mut peers) = Peers::load() else { return };
+        let old = peers
+            .client(fingerprint)
+            .and_then(|p| p.side)
+            .unwrap_or(self.default_side);
+        let mut changes = vec![(fingerprint.to_owned(), side)];
+        for p in &peers.clients {
+            if p.fingerprint != fingerprint && p.side == Some(side) {
+                changes.push((p.fingerprint.clone(), old));
+            }
+        }
+        for (fp, s) in &changes {
+            if let Some(p) = peers.clients.iter_mut().find(|p| &p.fingerprint == fp) {
+                p.side = Some(*s);
+            }
+        }
+        if let Err(err) = peers.save() {
+            warn!("não deu para gravar o lado: {err:#}");
+            return;
+        }
+        let mut clients = self.clients.lock().unwrap();
+        for (fp, s) in changes {
+            for (&id, c) in clients.iter_mut().filter(|(_, c)| c.fingerprint == fp) {
+                c.side = s;
+                #[cfg(windows)]
+                windows::set_side(id, s);
+                #[cfg(not(windows))]
+                let _ = id;
+                info!(name = %c.name, side = ?s, "lado do cliente mudado");
+            }
+        }
     }
 
     /// Muda a tecla de troca na hora e grava no config.toml. `false` se o nome não existir.
@@ -159,29 +246,40 @@ impl Control {
         let mut peers = Peers::load()?;
         peers.clients.retain(|p| p.fingerprint != fingerprint);
         peers.save()?;
-        let mut current = self.current.lock().unwrap();
-        if current
-            .as_ref()
-            .is_some_and(|c| c.fingerprint == fingerprint)
-            && let Some(c) = current.take()
-        {
-            info!(name = %c.name, "pareamento esquecido; encerrando a sessão");
-            let _ = c.cancel.send(());
+        let mut clients = self.clients.lock().unwrap();
+        let ids: Vec<ClientId> = clients
+            .iter()
+            .filter(|(_, c)| c.fingerprint == fingerprint)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            if let Some(c) = clients.remove(&id) {
+                info!(name = %c.name, "pareamento esquecido; encerrando a sessão");
+                let _ = c.cancel.send(());
+            }
         }
-        drop(current);
+        drop(clients);
         self.idle();
         Ok(())
     }
 
     /// Mostra "conectado" se houver sessão, senão "esperando".
     fn idle(&self) {
-        let status = match self.current.lock().unwrap().as_ref() {
-            Some(c) => Status::Connected {
-                peer: c.name.clone(),
-            },
-            None => Status::Waiting {
+        let names: Vec<String> = self
+            .clients
+            .lock()
+            .unwrap()
+            .values()
+            .map(|c| c.name.clone())
+            .collect();
+        let status = if names.is_empty() {
+            Status::Waiting {
                 addr: self.addr.lock().unwrap().clone(),
-            },
+            }
+        } else {
+            Status::Connected {
+                peer: names.join(" e "),
+            }
         };
         self.status.send_replace(status);
     }
@@ -190,18 +288,19 @@ impl Control {
 struct Server {
     platform: Arc<dyn Platform>,
     control: Arc<Control>,
-    events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Msg>>,
+    /// Canal de cada sessão (o distribuidor manda a ela o que a captura gerou para ela).
+    outs: Mutex<BTreeMap<ClientId, mpsc::UnboundedSender<Msg>>>,
     identity: Identity,
     name: String,
     pairing: tokio::sync::Mutex<()>,
     session: AtomicU64,
 }
 
-/// Escuta na placa da LAN, anuncia por mDNS e atende um cliente por vez.
+/// Escuta na placa da LAN, anuncia por mDNS e atende os clientes (um por computador).
 pub async fn serve(
     cfg: &ServerConfig,
     platform: Arc<dyn Platform>,
-    events: mpsc::UnboundedReceiver<Msg>,
+    mut events: mpsc::UnboundedReceiver<(ClientId, Msg)>,
     control: Arc<Control>,
 ) -> Result<()> {
     let iface = netif::choose(&cfg.bind)?;
@@ -217,12 +316,29 @@ pub async fn serve(
     let server = Arc::new(Server {
         platform,
         control: control.clone(),
-        events: tokio::sync::Mutex::new(events),
+        outs: Mutex::new(BTreeMap::new()),
         identity,
         name: name.clone(),
         pairing: tokio::sync::Mutex::new(()),
         session: AtomicU64::new(0),
     });
+
+    // Distribui o que a captura gera: para um cliente ou para todos (`ALL`).
+    {
+        let server = server.clone();
+        tokio::spawn(async move {
+            while let Some((to, msg)) = events.recv().await {
+                let outs = server.outs.lock().unwrap();
+                if to == ALL {
+                    for tx in outs.values() {
+                        let _ = tx.send(msg.clone());
+                    }
+                } else if let Some(tx) = outs.get(&to) {
+                    let _ = tx.send(msg);
+                }
+            }
+        });
+    }
 
     // Com mais de uma conta do Windows aberta (troca rápida de usuário), só o Crab da conta que
     // está na tela atende o Fedora; o das outras solta a porta e espera a vez.
@@ -297,8 +413,8 @@ pub async fn serve(
         info!("esta conta do Windows saiu da tela; o Crab dela solta o Fedora");
         drop(listener);
         drop(announce);
-        if let Some(current) = control.current.lock().unwrap().take() {
-            let _ = current.cancel.send(());
+        for (_, c) in std::mem::take(&mut *control.clients.lock().unwrap()) {
+            let _ = c.cancel.send(());
         }
     }
 }
@@ -401,30 +517,56 @@ impl Server {
         .await?;
 
         let screen = Rect::bounds(&screens).unwrap_or(DEFAULT_SCREEN);
-        info!(%name, %peer_addr, ?screen, "cliente conectado");
         let id = self.session.fetch_add(1, Ordering::SeqCst) + 1;
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        let old = self.control.current.lock().unwrap().replace(Current {
-            id,
-            name: name.clone(),
-            fingerprint,
-            screen,
-            cancel: cancel_tx,
-        });
-        if let Some(old) = old {
-            debug!("encerrando a sessão anterior");
-            let _ = old.cancel.send(());
-        }
-        self.control.idle();
-
-        let result = self.session(id, &name, rd, wr, screen, cancel_rx).await;
-        info!(%name, "cliente saiu");
+        // O mesmo computador conectando de novo (queda): a sessão velha sai.
         {
-            let mut current = self.control.current.lock().unwrap();
-            if current.as_ref().is_some_and(|c| c.id == id) {
-                *current = None;
+            let mut clients = self.control.clients.lock().unwrap();
+            let old: Vec<ClientId> = clients
+                .iter()
+                .filter(|(_, c)| c.fingerprint == fingerprint)
+                .map(|(&id, _)| id)
+                .collect();
+            for old in old {
+                if let Some(c) = clients.remove(&old) {
+                    debug!(name = %c.name, "encerrando a sessão anterior deste computador");
+                    let _ = c.cancel.send(());
+                }
             }
         }
+        let side = self.control.side_for(&fingerprint);
+        info!(%name, %peer_addr, ?screen, ?side, "cliente conectado");
+        let latency = Arc::new(proto::Latency::default());
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        self.outs.lock().unwrap().insert(id, out_tx);
+        self.control.clients.lock().unwrap().insert(
+            id,
+            Current {
+                name: name.clone(),
+                fingerprint,
+                screen,
+                side,
+                latency: latency.clone(),
+                cancel: cancel_tx,
+            },
+        );
+        self.control.idle();
+
+        let result = self
+            .session(
+                id,
+                &name,
+                rd,
+                wr,
+                (screen, side),
+                cancel_rx,
+                out_rx,
+                latency,
+            )
+            .await;
+        info!(%name, "cliente saiu");
+        self.outs.lock().unwrap().remove(&id);
+        self.control.clients.lock().unwrap().remove(&id);
         self.control.idle();
         result
     }
@@ -497,34 +639,30 @@ impl Server {
                     .collect::<Vec<_>>()
                     .join(":")
             }),
+            side: None,
         });
         peers.save()?;
         info!(%name, "pareado");
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn session<R, W>(
         &self,
-        id: u64,
+        id: ClientId,
         peer: &str,
         mut rd: R,
         mut wr: W,
-        screen: Rect,
+        place: (Rect, Side),
         mut cancel: oneshot::Receiver<()>,
+        mut events: mpsc::UnboundedReceiver<Msg>,
+        latency: Arc<proto::Latency>,
     ) -> Result<()>
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
         W: tokio::io::AsyncWrite + Unpin,
     {
-        // A sessão anterior solta o canal ao terminar.
-        let mut events = self.events.lock().await;
-        if self.session.load(Ordering::SeqCst) != id {
-            return Ok(()); // uma sessão mais nova já chegou
-        }
-        while events.try_recv().is_ok() {} // descarta o que ficou da sessão anterior
-        // Se o foco estava no cliente anterior, volta para o servidor antes.
-        self.platform.set_client(None);
-        self.platform.set_client(Some(screen));
+        self.platform.set_client(id, Some(place));
 
         // Leitura numa task: `read_msg` não pode ser cancelado no meio.
         let (in_tx, mut incoming) = mpsc::unbounded_channel();
@@ -545,7 +683,7 @@ impl Server {
         let mut probe = tokio::time::interval(crate::net::TEST_PING_EVERY);
         // Fora do teste o ramo fica desligado: sem isso os tiques perdidos viram rajada.
         probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        self.control.latency.clear();
+        latency.clear();
         let result: Result<()> = async {
             loop {
                 tokio::select! {
@@ -581,20 +719,20 @@ impl Server {
                             }
                             Some(Ok(Some(Msg::Features))) => {
                                 debug!("o cliente entende arquivos");
-                                crate::files::set_peer(Some(peer));
+                                crate::files::set_peer(id, Some(peer));
                             }
-                            Some(Ok(Some(Msg::FilesOffer { id, names, total }))) => {
-                                crate::files::offer_remote(id, names, total);
+                            Some(Ok(Some(Msg::FilesOffer { id: offer_id, names, total }))) => {
+                                crate::files::offer_remote(id, offer_id, names, total);
                             }
-                            Some(Ok(Some(Msg::PasteFiles { id }))) => {
-                                crate::files::spawn(crate::files::receive_here(id));
+                            Some(Ok(Some(Msg::PasteFiles { id: offer_id }))) => {
+                                crate::files::spawn(crate::files::receive_here(offer_id));
                             }
                             Some(Ok(Some(Msg::Ping))) => timeout(WRITE_TIMEOUT, proto::write_msg(&mut wr, &Msg::Pong))
                                 .await
                                 .context("o cliente parou de receber (envio travado)")??,
                             Some(Ok(Some(Msg::Pong))) => {
                                 if let Some(sent) = ping_sent.take() {
-                                    self.control.latency.record(sent.elapsed());
+                                    latency.record(sent.elapsed());
                                     self.control.net.record(sent.elapsed());
                                 }
                             }
@@ -632,10 +770,8 @@ impl Server {
 
         reader.abort();
         self.control.net.cancel_test();
-        if self.session.load(Ordering::SeqCst) == id {
-            self.platform.set_client(None);
-            crate::files::set_peer(None);
-        }
+        self.platform.set_client(id, None);
+        crate::files::set_peer(id, None);
         result
     }
 }
@@ -643,19 +779,48 @@ impl Server {
 /// O servidor visto pela janela.
 impl crate::service::Backend for Control {
     fn state(&self) -> ipc::State {
-        let current = self.current.lock().unwrap();
-        let peers = Peers::load()
+        let clients = self.clients.lock().unwrap();
+        let default_side = self.default_side;
+        let peers: Vec<ipc::PeerInfo> = Peers::load()
             .map(|p| p.clients)
             .unwrap_or_default()
             .into_iter()
-            .map(|p| ipc::PeerInfo {
-                connected: current
-                    .as_ref()
-                    .is_some_and(|c| c.fingerprint == p.fingerprint),
-                name: p.name,
-                fingerprint: p.fingerprint,
+            .map(|p| {
+                let live = clients.values().find(|c| c.fingerprint == p.fingerprint);
+                ipc::PeerInfo {
+                    connected: live.is_some(),
+                    side: Some(live.map_or(p.side.unwrap_or(default_side), |c| c.side)),
+                    screen: live.map(|c| c.screen),
+                    latency_ms: live.and_then(|c| c.latency.ms()),
+                    name: p.name,
+                    fingerprint: p.fingerprint,
+                }
             })
             .collect();
+        // Pareados sem lado guardado (nunca conectaram nesta versão): o primeiro lado livre,
+        // para não aparecerem um em cima do outro.
+        let mut peers = peers;
+        let mut used: Vec<Side> = Vec::new();
+        // Os conectados primeiro: o lado deles é o que vale de verdade.
+        peers.sort_by_key(|p| !p.connected);
+        for p in &mut peers {
+            let side = p.side.filter(|s| !used.contains(s)).or_else(|| {
+                [
+                    default_side,
+                    Side::Right,
+                    Side::Left,
+                    Side::Top,
+                    Side::Bottom,
+                ]
+                .into_iter()
+                .find(|s| !used.contains(s))
+            });
+            if let Some(side) = side {
+                used.push(side);
+            }
+            p.side = side;
+        }
+        let first = clients.values().next();
         ipc::State {
             role: ipc::Role::Server,
             version: env!("CARGO_PKG_VERSION").into(),
@@ -664,13 +829,13 @@ impl crate::service::Backend for Control {
             address: self.addr.lock().unwrap().clone(),
             interface: self.interface.lock().unwrap().clone(),
             local_screen: local_screen(),
-            peer_screen: current.as_ref().map(|c| c.screen),
-            side: self.side(),
+            peer_screen: first.map(|c| c.screen),
+            side: first.map_or_else(|| self.side(), |c| c.side),
             switch_key: self.switch_key(),
             peers,
             paused: false,
             autostart: autostart_state(),
-            latency_ms: current.as_ref().and(self.latency.ms()),
+            latency_ms: first.and_then(|c| c.latency.ms()),
             net: Some(ipc::NetView::now(&self.net)),
             files: Some(crate::files::ipc_view()),
             elevated: elevated_state(),
@@ -732,6 +897,7 @@ impl crate::service::Backend for Control {
             | Cmd::CancelTransfer
             | Cmd::SetSaveDir(_)
             | Cmd::ChooseSaveDir => {}
+            Cmd::SetPeerSide(fp, side) => self.set_peer_side(&fp, side),
         }
     }
 }

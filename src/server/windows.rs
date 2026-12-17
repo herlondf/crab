@@ -42,9 +42,10 @@ use windows::{
 };
 
 use super::{
-    Platform,
+    ALL, ClientId, Platform,
     focus::{Focus, Out},
 };
+use crate::config::Side;
 use crate::{
     config::ServerConfig,
     keymap::{self, ev},
@@ -54,7 +55,7 @@ use crate::{
 /// Estado que os hooks enxergam. Hook de baixo nível não recebe contexto, então é global.
 struct Hooks {
     focus: Mutex<Focus>,
-    tx: mpsc::UnboundedSender<Msg>,
+    tx: mpsc::UnboundedSender<(ClientId, Msg)>,
 }
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
@@ -91,7 +92,8 @@ const KEY_V: u32 = 47;
 
 /// Ctrl+V com arquivos copiados do outro lado: no lugar de colar texto, a cópia de arquivos
 /// começa (quem recebe pergunta onde salvar). `true`: engolir a tecla.
-fn paste_files(code: u32, pressed: bool, remote: bool) -> bool {
+fn paste_files(code: u32, pressed: bool, active: Option<ClientId>) -> bool {
+    let remote = active.is_some();
     match code {
         ev::KEY_LEFTCTRL | ev::KEY_RIGHTCTRL => CTRL.store(pressed, Ordering::Relaxed),
         ev::KEY_LEFTALT | ev::KEY_RIGHTALT => ALT.store(pressed, Ordering::Relaxed),
@@ -112,9 +114,10 @@ fn paste_files(code: u32, pressed: bool, remote: bool) -> bool {
     match crate::files::paste_action(remote) {
         crate::files::Paste::Pass => false,
         crate::files::Paste::Send(id) => {
+            let Some(to) = active else { return false };
             info!("Ctrl+V no outro computador: enviando os arquivos copiados aqui");
             EAT_V.store(true, Ordering::Relaxed);
-            crate::files::authorize_and_paste(id);
+            crate::files::authorize_and_paste(id, to);
             true
         }
         crate::files::Paste::Receive(id) => {
@@ -129,7 +132,10 @@ fn paste_files(code: u32, pressed: bool, remote: bool) -> bool {
 /// O texto que veio do cliente e foi posto no clipboard, para não devolvê-lo.
 static LAST_REMOTE_CLIP: Mutex<Option<String>> = Mutex::new(None);
 
-pub fn start(cfg: &ServerConfig) -> Result<(Arc<dyn Platform>, mpsc::UnboundedReceiver<Msg>)> {
+/// O que a captura gera: cada mensagem com o cliente de destino.
+pub type Events = mpsc::UnboundedReceiver<(ClientId, Msg)>;
+
+pub fn start(cfg: &ServerConfig) -> Result<(Arc<dyn Platform>, Events)> {
     // Coordenadas físicas em todas as telas, iguais às do hook.
     // SAFETY: chamada simples, antes de qualquer janela.
     unsafe {
@@ -145,10 +151,10 @@ pub fn start(cfg: &ServerConfig) -> Result<(Arc<dyn Platform>, mpsc::UnboundedRe
     info!(?local, side = ?cfg.client_side, key = %cfg.switch_key, "tela do servidor");
 
     let (tx, rx) = mpsc::unbounded_channel();
-    crate::files::set_outbox(tx.clone());
+    crate::files::set_outbox_many(tx.clone());
     if HOOKS
         .set(Hooks {
-            focus: Mutex::new(Focus::new(cfg.client_side, switch_key, local)),
+            focus: Mutex::new(Focus::new(switch_key, local)),
             tx: tx.clone(),
         })
         .is_err()
@@ -171,10 +177,10 @@ pub fn start(cfg: &ServerConfig) -> Result<(Arc<dyn Platform>, mpsc::UnboundedRe
     Ok((Arc::new(WinPlatform), rx))
 }
 
-/// Muda o lado do cliente na hora (pela bandeja).
-pub fn set_side(side: crate::config::Side) {
+/// Muda o lado de um cliente na hora.
+pub fn set_side(id: ClientId, side: Side) {
     if let Some(hooks) = HOOKS.get() {
-        let out = hooks.focus.lock().unwrap().set_side(side);
+        let out = hooks.focus.lock().unwrap().set_side(id, side);
         apply(hooks, out);
     }
 }
@@ -314,8 +320,11 @@ fn hook_thread(ready: std::sync::mpsc::Sender<Result<()>>) {
 
 /// Aplica a decisão da [`Focus`]. Devolve `true` se o evento deve ser engolido.
 fn apply(hooks: &Hooks, out: Out) -> bool {
-    for msg in out.msgs {
-        let _ = hooks.tx.send(msg);
+    for (to, msg) in out.msgs {
+        if matches!(msg, Msg::Enter { .. }) {
+            crate::files::note_focus(to);
+        }
+        let _ = hooks.tx.send((to, msg));
     }
     if let Some((x, y)) = out.warp {
         // SAFETY: SetCursorPos não tem pré-condições.
@@ -375,7 +384,7 @@ fn handle_key(hooks: &Hooks, info: &KBDLLHOOKSTRUCT) -> bool {
         .get_or_insert_with(Default::default)
         .insert(code, info.vkCode);
     prune(&mut focus);
-    if paste_files(code, pressed, focus.is_remote()) {
+    if paste_files(code, pressed, focus.active()) {
         return true;
     }
     let out = focus.key(code, pressed);
@@ -438,9 +447,9 @@ fn handle_mouse(hooks: &Hooks, message: u32, info: &MSLLHOOKSTRUCT) -> bool {
 struct WinPlatform;
 
 impl Platform for WinPlatform {
-    fn set_client(&self, screen: Option<Rect>) {
+    fn set_client(&self, id: ClientId, client: Option<(Rect, Side)>) {
         if let Some(hooks) = HOOKS.get() {
-            let out = hooks.focus.lock().unwrap().set_client(screen);
+            let out = hooks.focus.lock().unwrap().set_client(id, client);
             apply(hooks, out);
         }
     }
@@ -490,7 +499,7 @@ impl Platform for WinPlatform {
 }
 
 /// Olha o número de sequência do clipboard e manda o texto novo ao cliente.
-fn clipboard_watch(tx: mpsc::UnboundedSender<Msg>) {
+fn clipboard_watch(tx: mpsc::UnboundedSender<(ClientId, Msg)>) {
     // SAFETY: GetClipboardSequenceNumber não tem pré-condições.
     let mut last_seq = unsafe { GetClipboardSequenceNumber() };
     let mut clipboard = None;
@@ -516,7 +525,7 @@ fn clipboard_watch(tx: mpsc::UnboundedSender<Msg>) {
             && !paths.is_empty()
         {
             let msg = crate::files::offer_local(paths);
-            crate::files::send_msg(msg);
+            crate::files::send_msg(None, msg);
             continue;
         }
         let text = match c.get_text() {
@@ -537,6 +546,6 @@ fn clipboard_watch(tx: mpsc::UnboundedSender<Msg>) {
         let text = proto::clip_text(&text).to_owned();
         debug!(bytes = text.len(), "clipboard do Windows mudou");
         crate::files::note_text();
-        let _ = tx.send(Msg::Clipboard { text });
+        let _ = tx.send((ALL, Msg::Clipboard { text }));
     }
 }

@@ -75,7 +75,7 @@ fn run(control: Arc<Control>) -> Result<()> {
     let menu = Menu::new();
     let status_item = MenuItem::new(status.text(), false, None);
 
-    let side_menu = Submenu::new("Lado do Fedora", true);
+    let side_menu = Submenu::new("Lado do primeiro computador", true);
     let sides: Vec<_> = SIDES
         .iter()
         .map(|(s, label)| {

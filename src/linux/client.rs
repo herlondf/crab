@@ -165,6 +165,9 @@ impl crate::service::Backend for Control {
                     name: p.name,
                     fingerprint: p.fingerprint,
                     connected,
+                    side: None,
+                    screen: None,
+                    latency_ms: None,
                 })
                 .collect(),
             paused: *self.paused.borrow(),
@@ -208,7 +211,8 @@ impl crate::service::Backend for Control {
             | Cmd::SendPaths(_)
             | Cmd::CancelTransfer
             | Cmd::SetSaveDir(_)
-            | Cmd::ChooseSaveDir => {}
+            | Cmd::ChooseSaveDir
+            | Cmd::SetPeerSide(..) => {}
         }
     }
 }
@@ -433,6 +437,7 @@ async fn connect_once(
             name: server_name.clone(),
             fingerprint: server_fp,
             mac: None,
+            side: None,
         });
         peers.save()?;
         info!(server = %server_name, "pareado");
@@ -443,7 +448,7 @@ async fn connect_once(
     let files_ok = features >= proto::FEATURES;
     if files_ok {
         proto::write_msg(&mut wr, &Msg::Features).await?;
-        crate::files::set_peer(Some(&server_name));
+        crate::files::set_peer(1, Some(&server_name));
     }
     control.status.send_replace(Status::Connected {
         peer: server_name.clone(),
@@ -524,7 +529,7 @@ async fn connect_once(
                                 }
                             }
                             Msg::FilesOffer { id, names, total } => {
-                                crate::files::offer_remote(id, names, total);
+                                crate::files::offer_remote(1, id, names, total);
                             }
                             Msg::PasteFiles { id } => {
                                 let link = link.clone();
@@ -600,7 +605,7 @@ async fn connect_once(
     reader.abort();
     control.latency.clear();
     control.net.cancel_test();
-    crate::files::set_peer(None);
+    crate::files::set_peer(1, None);
     result
 }
 
