@@ -101,11 +101,19 @@ impl Injector {
     pub fn dry_run() -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<Input>();
         let (_ready_tx, ready) = watch::channel(true);
+        // Tela de faz de conta (`CRAB_DRY_SCREEN=1366x768` para testar outra).
+        let (width, height) = std::env::var("CRAB_DRY_SCREEN")
+            .ok()
+            .and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .unwrap_or((1920, 1080));
         let (_screens_tx, screens) = watch::channel(vec![Rect {
             x: 0,
             y: 0,
-            width: 1920,
-            height: 1080,
+            width,
+            height,
         }]);
         tokio::spawn(async move {
             let mut moves = 0u64;

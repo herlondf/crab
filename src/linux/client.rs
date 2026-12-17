@@ -172,6 +172,8 @@ impl crate::service::Backend for Control {
                     fingerprint: p.fingerprint,
                     connected,
                     side: None,
+                    start: 0.0,
+                    end: 1.0,
                     screen: None,
                     latency_ms: None,
                     stream: false,
@@ -226,7 +228,8 @@ impl crate::service::Backend for Control {
             | Cmd::ChooseSaveDir
             | Cmd::SetPeerSide(..)
             | Cmd::SetPeerStream(..)
-            | Cmd::WatchScreen => {}
+            | Cmd::WatchScreen
+            | Cmd::SetPeerPlace(..) => {}
             Cmd::SetShareScreen(on) => {
                 config::update(|c| c.client.share_screen = on);
                 info!(on, "mostrar a tela no servidor: reiniciando o Crab");
@@ -482,6 +485,9 @@ async fn connect_once(
             mac: None,
             side: None,
             stream: None,
+            start: None,
+            end: None,
+            screen: None,
         });
         peers.save()?;
         info!(server = %server_name, "pareado");

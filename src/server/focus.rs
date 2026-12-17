@@ -46,10 +46,37 @@ impl Out {
     }
 }
 
+/// Onde um cliente encosta no servidor: o lado e o trecho da borda.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    pub side: Side,
+    /// Começo e fim do trecho da borda que leva a ele, como fração da borda do servidor (0: no
+    /// topo ou na esquerda; 1: embaixo ou na direita). Padrão: a borda toda.
+    pub start: f64,
+    pub end: f64,
+}
+
+impl Place {
+    pub fn new(side: Side) -> Self {
+        Self {
+            side,
+            start: 0.0,
+            end: 1.0,
+        }
+    }
+
+    /// Trecho válido: dentro da borda e com pelo menos 10% dela.
+    pub fn normalized(self) -> Self {
+        let start = self.start.clamp(0.0, 0.9);
+        let end = self.end.clamp(start + 0.1, 1.0);
+        Self { start, end, ..self }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Slot {
     id: ClientId,
-    side: Side,
+    place: Place,
     screen: Rect,
 }
 
@@ -105,17 +132,29 @@ impl Focus {
         self.clients.iter().find(|s| s.id == id).copied()
     }
 
-    /// Muda o lado de um cliente (pela interface). Se o foco estiver nele, volta antes.
-    pub fn set_side(&mut self, id: ClientId, side: Side) -> Out {
+    /// Muda onde um cliente encosta (pela interface). Se o foco estiver nele, volta antes.
+    pub fn set_place(&mut self, id: ClientId, place: Place) -> Out {
         let out = if self.active == Some(id) {
             self.leave()
         } else {
             Out::pass()
         };
         if let Some(s) = self.clients.iter_mut().find(|s| s.id == id) {
-            s.side = side;
+            s.place = place;
         }
         out
+    }
+
+    /// O trecho da borda do servidor que leva ao cliente: (início, fim) em pixels do servidor,
+    /// ao longo da borda (y nas laterais, x em cima e embaixo).
+    fn span(&self, slot: &Slot) -> (f64, f64) {
+        let l = self.local;
+        let (start, len) = match slot.place.side {
+            Side::Left | Side::Right => (l.y as f64, l.height as f64),
+            Side::Top | Side::Bottom => (l.x as f64, l.width as f64),
+        };
+        let p = slot.place.normalized();
+        (start + p.start * len, start + p.end * len)
     }
 
     /// Devolve o foco ao servidor agora, se estiver num cliente (proteção: o servidor ficou
@@ -155,15 +194,15 @@ impl Focus {
 
     /// Um cliente conectou (`Some`, com a tela e o lado) ou saiu (`None`). Se sair com o foco
     /// nele, o foco volta ao Windows.
-    pub fn set_client(&mut self, id: ClientId, client: Option<(Rect, Side)>) -> Out {
+    pub fn set_client(&mut self, id: ClientId, client: Option<(Rect, Place)>) -> Out {
         match client {
-            Some((screen, side)) => {
+            Some((screen, place)) => {
                 match self.clients.iter_mut().find(|s| s.id == id) {
                     Some(s) => {
                         s.screen = screen;
-                        s.side = side;
+                        s.place = place;
                     }
-                    None => self.clients.push(Slot { id, side, screen }),
+                    None => self.clients.push(Slot { id, place, screen }),
                 }
                 Out::pass()
             }
@@ -306,24 +345,33 @@ impl Focus {
             return Out::pass();
         }
         let l = self.local;
-        let hit = |side: Side| match side {
-            Side::Right => x >= l.right() - 1,
-            Side::Left => x <= l.x,
-            Side::Bottom => y >= l.bottom() - 1,
-            Side::Top => y <= l.y,
+        let hit = |slot: &Slot| {
+            let at_edge = match slot.place.side {
+                Side::Right => x >= l.right() - 1,
+                Side::Left => x <= l.x,
+                Side::Bottom => y >= l.bottom() - 1,
+                Side::Top => y <= l.y,
+            };
+            // Só no trecho da borda onde o cliente encosta.
+            let along = match slot.place.side {
+                Side::Left | Side::Right => y as f64,
+                Side::Top | Side::Bottom => x as f64,
+            };
+            let (a, b) = self.span(slot);
+            at_edge && along >= a.floor() && along < b.ceil()
         };
-        let Some(slot) = self.clients.iter().find(|s| hit(s.side)).copied() else {
+        let Some(slot) = self.clients.iter().find(|s| hit(s)).copied() else {
             return Out::pass();
         };
-        // Mesma fração ao longo da borda, do outro lado.
-        let fx = frac(x, l.x, l.width);
-        let fy = frac(y, l.y, l.height);
+        // Mesma fração ao longo do trecho, do outro lado.
+        let (a, b) = self.span(&slot);
+        let f = |v: i32| ((v as f64 - a) / (b - a).max(1.0)).clamp(0.0, 1.0);
         let c = slot.screen;
-        let (cx, cy) = match slot.side {
-            Side::Right => (c.x as f64 + 1.0, c.y as f64 + fy * c.height as f64),
-            Side::Left => (c.right() as f64 - 2.0, c.y as f64 + fy * c.height as f64),
-            Side::Bottom => (c.x as f64 + fx * c.width as f64, c.y as f64 + 1.0),
-            Side::Top => (c.x as f64 + fx * c.width as f64, c.bottom() as f64 - 2.0),
+        let (cx, cy) = match slot.place.side {
+            Side::Right => (c.x as f64 + 1.0, c.y as f64 + f(y) * c.height as f64),
+            Side::Left => (c.right() as f64 - 2.0, c.y as f64 + f(y) * c.height as f64),
+            Side::Bottom => (c.x as f64 + f(x) * c.width as f64, c.y as f64 + 1.0),
+            Side::Top => (c.x as f64 + f(x) * c.width as f64, c.bottom() as f64 - 2.0),
         };
         let mut out = self.enter(slot.id, cx, cy);
         out.block = true;
@@ -345,7 +393,7 @@ impl Focus {
         let ny = self.cursor.1 + dy;
 
         // Passou da borda de volta?
-        let back = match slot.side {
+        let back = match slot.place.side {
             Side::Right => nx < c.x as f64,
             Side::Left => nx >= c.right() as f64,
             Side::Bottom => ny < c.y as f64,
@@ -355,11 +403,14 @@ impl Focus {
             let fx = frac_f(self.cursor.0, c.x, c.width);
             let fy = frac_f(self.cursor.1, c.y, c.height);
             let l = self.local;
-            let pos = match slot.side {
-                Side::Right => (l.right() - 2, l.y + (fy * l.height as f64) as i32),
-                Side::Left => (l.x + 1, l.y + (fy * l.height as f64) as i32),
-                Side::Bottom => (l.x + (fx * l.width as f64) as i32, l.bottom() - 2),
-                Side::Top => (l.x + (fx * l.width as f64) as i32, l.y + 1),
+            // Volta no mesmo ponto do trecho da borda.
+            let (a, b) = self.span(&slot);
+            let at = |f: f64| (a + f * (b - a)) as i32;
+            let pos = match slot.place.side {
+                Side::Right => (l.right() - 2, at(fy).min(l.bottom() - 1)),
+                Side::Left => (l.x + 1, at(fy).min(l.bottom() - 1)),
+                Side::Bottom => (at(fx).min(l.right() - 1), l.bottom() - 2),
+                Side::Top => (at(fx).min(l.right() - 1), l.y + 1),
             };
             let mut out = self.leave_to(pos);
             out.block = true;
@@ -422,10 +473,6 @@ impl Focus {
     }
 }
 
-fn frac(v: i32, start: i32, len: u32) -> f64 {
-    ((v - start) as f64 / len.max(1) as f64).clamp(0.0, 1.0)
-}
-
 fn frac_f(v: f64, start: i32, len: u32) -> f64 {
     ((v - start as f64) / len.max(1) as f64).clamp(0.0, 1.0)
 }
@@ -453,7 +500,7 @@ mod tests {
 
     fn focus() -> Focus {
         let mut f = Focus::new(KEY_SCROLLLOCK, LOCAL);
-        f.set_client(A, Some((CLIENT, Side::Right)));
+        f.set_client(A, Some((CLIENT, Place::new(Side::Right))));
         f
     }
 
@@ -604,7 +651,7 @@ mod tests {
     fn mudar_o_lado_com_o_foco_no_cliente_devolve_o_foco() {
         let mut f = focus();
         f.motion(2559, 100);
-        let out = f.set_side(A, Side::Left);
+        let out = f.set_place(A, Place::new(Side::Left));
         assert_eq!(m(&out), vec![Msg::Leave]);
         assert!(!f.is_remote());
         // Agora a borda direita não leva mais ao cliente; a esquerda leva.
@@ -634,7 +681,7 @@ mod tests {
     #[test]
     fn cliente_a_esquerda() {
         let mut f = Focus::new(KEY_SCROLLLOCK, LOCAL);
-        f.set_client(A, Some((CLIENT, Side::Left)));
+        f.set_client(A, Some((CLIENT, Place::new(Side::Left))));
         let out = f.motion(0, 0);
         assert_eq!(m(&out), vec![Msg::Enter { x: 1918.0, y: 0.0 }]);
         let out = f.motion(1280 + 5, 720);
@@ -645,7 +692,7 @@ mod tests {
     #[test]
     fn dois_clientes_cada_um_numa_borda() {
         let mut f = focus();
-        f.set_client(B, Some((CLIENT, Side::Left)));
+        f.set_client(B, Some((CLIENT, Place::new(Side::Left))));
         let out = f.motion(0, 720);
         assert_eq!(
             out.msgs,
@@ -669,7 +716,7 @@ mod tests {
     #[test]
     fn tecla_de_troca_percorre_todos_e_volta_ao_windows() {
         let mut f = focus();
-        f.set_client(B, Some((CLIENT, Side::Left)));
+        f.set_client(B, Some((CLIENT, Place::new(Side::Left))));
         let out = f.key(KEY_SCROLLLOCK, true);
         assert_eq!(out.msgs, vec![(A, Msg::Enter { x: 960.0, y: 540.0 })]);
         f.key(KEY_SCROLLLOCK, false);
@@ -687,7 +734,7 @@ mod tests {
     #[test]
     fn tecla_solta_depois_de_trocar_de_cliente_nao_vai_ao_outro() {
         let mut f = focus();
-        f.set_client(B, Some((CLIENT, Side::Left)));
+        f.set_client(B, Some((CLIENT, Place::new(Side::Left))));
         f.key(KEY_SCROLLLOCK, true);
         f.key(KEY_SCROLLLOCK, false);
         f.key(KEY_LEFTCTRL, true); // no A
@@ -701,9 +748,43 @@ mod tests {
     #[test]
     fn cliente_que_sai_sem_foco_nao_mexe_no_foco() {
         let mut f = focus();
-        f.set_client(B, Some((CLIENT, Side::Left)));
+        f.set_client(B, Some((CLIENT, Place::new(Side::Left))));
         f.motion(2559, 100);
         assert_eq!(f.set_client(B, None), Out::pass());
         assert_eq!(f.active(), Some(A));
+    }
+
+    #[test]
+    fn cliente_na_metade_de_baixo_so_entra_por_ela() {
+        // Servidor 2560x1440; cliente encostado só na metade de baixo da borda direita.
+        let mut f = Focus::new(KEY_SCROLLLOCK, LOCAL);
+        let netbook = Rect {
+            x: 0,
+            y: 0,
+            width: 1366,
+            height: 768,
+        };
+        f.set_client(
+            A,
+            Some((
+                netbook,
+                Place {
+                    side: Side::Right,
+                    start: 0.5,
+                    end: 1.0,
+                },
+            )),
+        );
+        // Em cima: a borda não leva a lugar nenhum.
+        assert_eq!(f.motion(2559, 100), Out::pass());
+        // No começo do trecho (720): entra no topo do cliente.
+        let out = f.motion(2559, 720);
+        assert_eq!(m(&out), vec![Msg::Enter { x: 1.0, y: 0.0 }]);
+        // Volta pela borda no meio do cliente: cai no meio do trecho.
+        f.motion(1280, 720 + 384); // desce até o meio do cliente
+        let out = f.motion(1280 - 10, 720);
+        assert_eq!(m(&out), vec![Msg::Leave]);
+        // Meio do cliente (384 de 768) = meio do trecho (720 + 360).
+        assert_eq!(out.warp, Some((2558, 720 + 360)));
     }
 }

@@ -26,6 +26,9 @@ pub struct PeerInfo {
     pub connected: bool,
     /// Servidor: de que lado fica este cliente.
     pub side: Option<Side>,
+    /// Servidor: o trecho da borda que leva a ele (fração da borda).
+    pub start: f64,
+    pub end: f64,
     /// Servidor: a tela dele, quando conectado.
     pub screen: Option<Rect>,
     /// Servidor: tempo de ida e volta até ele, quando conectado.
@@ -159,6 +162,8 @@ pub enum Cmd {
     SetShareScreen(bool),
     /// A janela da tela quer receber os quadros (`Event::Frame`).
     WatchScreen,
+    /// Servidor: onde um cliente encosta (impressão digital, lado, começo e fim do trecho).
+    SetPeerPlace(String, Side, f64, f64),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -414,6 +419,8 @@ mod tests {
                 fingerprint: "abc".into(),
                 connected: true,
                 side: None,
+                start: 0.0,
+                end: 1.0,
                 screen: None,
                 latency_ms: None,
                 stream: true,

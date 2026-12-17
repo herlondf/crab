@@ -248,6 +248,14 @@ pub struct Peer {
     /// Servidor: mostrar a tela deste cliente (padrão: sim, se ele compartilhar).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<bool>,
+    /// Servidor: o trecho da borda que leva a ele (fração da borda; padrão: a borda toda).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<f64>,
+    /// Servidor: a tela dele da última vez que conectou (para a disposição).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<proto::Rect>,
 }
 
 impl Peers {

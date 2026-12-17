@@ -22,6 +22,7 @@ use crate::{
     config::Side,
     ipc::{self, Cmd, Event, Role, State},
     proto::{Rect, read_frame, write_frame},
+    server::Place,
 };
 
 const RED: Color32 = Color32::from_rgb(0xDE, 0x51, 0x53);
@@ -194,7 +195,7 @@ struct App {
     server_edit: Option<String>,
     log_filter: String,
     /// Computador sendo arrastado no editor de disposição (impressão digital e posição).
-    dragging: Option<(String, Pos2)>,
+    dragging: Option<Drag>,
     confirm_quit: bool,
     /// Windows: quando o ícone foi posto na janela (é reposto de tempos em tempos).
     #[cfg(windows)]
@@ -551,13 +552,13 @@ impl App {
         section(ui, "Disposição das telas", |ui| {
             ui.label(
                 RichText::new(
-                    "Arraste cada computador para o lado em que ele fica na sua mesa. A tecla de troca passa por todos, na ordem em que conectaram.",
+                    "Arraste cada computador para o lado e a posição em que ele fica na sua mesa; puxe as pontas para definir até onde a tela dele vai (o cursor só passa por esse trecho da borda). A tecla de troca passa por todos.",
                 )
                 .weak(),
             );
             ui.add_space(4.0);
-            if let Some((fp, side)) = self.layout_editor(ui, s) {
-                self.send(Cmd::SetPeerSide(fp, side));
+            if let Some((fp, pl)) = self.layout_editor(ui, s) {
+                self.send(Cmd::SetPeerPlace(fp, pl.side, pl.start, pl.end));
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1119,129 +1120,379 @@ impl App {
         });
     }
 
-    /// Desenha o Windows no meio e cada computador pareado no seu lado; arrastar um muda o
-    /// lado dele (se outro já estava lá, os dois trocam). Devolve (impressão digital, lado).
-    fn layout_editor(&mut self, ui: &mut egui::Ui, s: &State) -> Option<(String, Side)> {
+    /// A disposição: o Windows no meio e cada computador pareado encostado no trecho da borda
+    /// dele, tudo na proporção das telas. Arrastar o corpo muda o lado e a posição; puxar uma
+    /// ponta muda até onde ele vai. Devolve (impressão digital, novo lugar).
+    fn layout_editor(&mut self, ui: &mut egui::Ui, s: &State) -> Option<(String, Place)> {
         let width = ui.available_width();
-        let (canvas, painter) = ui.allocate_painter(Vec2::new(width, 260.0), Sense::hover());
+        let (canvas, painter) = ui.allocate_painter(Vec2::new(width, 300.0), Sense::hover());
         let canvas = canvas.rect;
-        painter.rect_filled(canvas, CornerRadius::same(8), ui.visuals().extreme_bg_color);
+        painter.rect_filled(
+            canvas,
+            CornerRadius::same(10),
+            ui.visuals().extreme_bg_color,
+        );
 
-        let tile = |screen: Option<Rect>, max: f32| {
-            let (w, h) = screen.map_or((16.0, 9.0), |r| (r.width as f32, r.height as f32));
-            let k = max / w.max(h);
-            Vec2::new(w * k, h * k)
+        let aspect = |r: Option<Rect>| {
+            r.map_or(16.0 / 9.0, |r| {
+                r.width.max(1) as f32 / r.height.max(1) as f32
+            })
         };
-        let win = ERect::from_center_size(canvas.center(), tile(s.local_screen, 140.0));
-        let gap = 10.0;
-        let place = |side: Side, size: Vec2| -> ERect {
-            let c = win.center();
-            let center = match side {
-                Side::Right => Pos2::new(win.right() + gap + size.x / 2.0, c.y),
-                Side::Left => Pos2::new(win.left() - gap - size.x / 2.0, c.y),
-                Side::Top => Pos2::new(c.x, win.top() - gap - size.y / 2.0),
-                Side::Bottom => Pos2::new(c.x, win.bottom() + gap + size.y / 2.0),
+        let server_aspect = aspect(s.local_screen);
+        // Cada computador com o lugar que vale agora (o que está sendo arrastado, com a prévia).
+        let drag = self.dragging.clone();
+        let peers: Vec<(&crate::ipc::PeerInfo, Place)> = s
+            .peers
+            .iter()
+            .filter_map(|p| {
+                let side = p.side?;
+                let place = Place {
+                    side,
+                    start: p.start,
+                    end: p.end,
+                };
+                Some((p, place))
+            })
+            .collect();
+
+        // Tamanhos na unidade "altura do Windows = 1"; depois a escala que cabe no quadro.
+        let thickness = |p: &crate::ipc::PeerInfo, pl: &Place| -> f32 {
+            let len = (pl.end - pl.start) as f32
+                * match pl.side {
+                    Side::Left | Side::Right => 1.0,
+                    Side::Top | Side::Bottom => server_aspect,
+                };
+            let a = aspect(p.screen);
+            let t = match pl.side {
+                Side::Left | Side::Right => len * a,
+                Side::Top | Side::Bottom => len / a,
             };
-            ERect::from_center_size(center, size)
+            t.clamp(0.25, 1.6)
         };
-        let slot_size = tile(None, 110.0);
+        let max_t = |side: Side| {
+            peers
+                .iter()
+                .filter(|(_, pl)| pl.side == side)
+                .map(|(p, pl)| thickness(p, pl))
+                .fold(0.0f32, f32::max)
+                // Sempre um espaço livre de cada lado, para soltar ali.
+                .max(0.35)
+        };
+        let gap = 0.06;
+        let total_w = max_t(Side::Left) + gap + server_aspect + gap + max_t(Side::Right);
+        let total_h = max_t(Side::Top) + gap + 1.0 + gap + max_t(Side::Bottom);
+        let inner = canvas.shrink(14.0);
+        let k = (inner.width() / total_w).min(inner.height() / total_h);
+        let origin = Pos2::new(
+            inner.center().x - total_w * k / 2.0 + (max_t(Side::Left) + gap) * k,
+            inner.center().y - total_h * k / 2.0 + (max_t(Side::Top) + gap) * k,
+        );
+        let win = ERect::from_min_size(origin, Vec2::new(server_aspect * k, k));
+        let gap_px = gap * k;
 
-        // Encaixes livres. Arrastando, o de destino fica destacado.
-        let target = self
-            .dragging
-            .as_ref()
-            .map(|(_, pos)| nearest_side(win, *pos));
-        let taken: Vec<Side> = s.peers.iter().filter_map(|p| p.side).collect();
-        for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
-            let r = place(side, slot_size).intersect(canvas.shrink(2.0));
-            if Some(side) == target {
-                painter.rect(
-                    r,
-                    CornerRadius::same(6),
-                    RED.gamma_multiply(0.15),
-                    Stroke::new(2.0, RED),
-                    StrokeKind::Inside,
-                );
-            } else if !taken.contains(&side) || target.is_some() {
-                painter.rect_stroke(
-                    r,
-                    CornerRadius::same(6),
-                    Stroke::new(1.0, ui.visuals().weak_text_color().gamma_multiply(0.4)),
-                    StrokeKind::Inside,
-                );
+        // O retângulo de um computador num lugar.
+        let tile = |p: &crate::ipc::PeerInfo, pl: &Place| -> ERect {
+            let t = thickness(p, pl) * k;
+            match pl.side {
+                Side::Left | Side::Right => {
+                    let y0 = win.top() + pl.start as f32 * win.height();
+                    let y1 = win.top() + pl.end as f32 * win.height();
+                    let x0 = if pl.side == Side::Right {
+                        win.right() + gap_px
+                    } else {
+                        win.left() - gap_px - t
+                    };
+                    ERect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + t, y1))
+                }
+                Side::Top | Side::Bottom => {
+                    let x0 = win.left() + pl.start as f32 * win.width();
+                    let x1 = win.left() + pl.end as f32 * win.width();
+                    let y0 = if pl.side == Side::Bottom {
+                        win.bottom() + gap_px
+                    } else {
+                        win.top() - gap_px - t
+                    };
+                    ERect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y0 + t))
+                }
             }
-        }
+        };
 
         // O Windows.
+        let shadow = |r: ERect| {
+            painter.rect_filled(
+                r.translate(Vec2::new(0.0, 2.0)),
+                CornerRadius::same(8),
+                Color32::from_black_alpha(40),
+            );
+        };
+        shadow(win);
         painter.rect(
             win,
-            CornerRadius::same(6),
+            CornerRadius::same(8),
             ui.visuals().widgets.inactive.bg_fill,
             Stroke::new(1.5, GRAY),
             StrokeKind::Inside,
         );
-        screen_label(&painter, win, "Windows", &s.name, ui.visuals().text_color());
+        let res = |r: Option<Rect>| r.map(|r| format!("{} × {}", r.width, r.height));
+        screen_label(
+            &painter,
+            win,
+            "Windows",
+            &format!("{}  {}", s.name, res(s.local_screen).unwrap_or_default()),
+            ui.visuals().text_color(),
+        );
 
-        // Cada computador pareado, arrastável. O que está sendo arrastado vai por último (fica
-        // por cima).
+        let pointer = ui.input(|i| i.pointer.interact_pos());
         let mut chosen = None;
-        let mut peers: Vec<&crate::ipc::PeerInfo> = s.peers.iter().collect();
-        peers.sort_by_key(|p| {
-            self.dragging
-                .as_ref()
-                .is_some_and(|(fp, _)| fp == &p.fingerprint)
-        });
-        for peer in peers {
-            let Some(side) = peer.side else { continue };
-            let size = tile(peer.screen, 110.0);
-            let rest = place(side, size).intersect(canvas.shrink(2.0));
-            let id = ui.scope_id().with(("tela", &peer.fingerprint));
-            let resp = ui.interact(rest, id, Sense::drag());
-            let r = if resp.dragged() {
-                let pos = ui
-                    .input(|i| i.pointer.interact_pos())
-                    .unwrap_or(rest.center());
-                self.dragging = Some((peer.fingerprint.clone(), pos));
-                ERect::from_center_size(pos, size)
+        let mut dragging_now = None;
+        for (p, current) in &peers {
+            let rest = tile(p, current);
+            let id = ui.scope_id().with(("tela", &p.fingerprint));
+            // As pontas (ao longo da borda) puxam; o resto arrasta.
+            let along_lr = matches!(current.side, Side::Left | Side::Right);
+            let handle = 8.0;
+            let (h0, h1) = if along_lr {
+                (
+                    ERect::from_min_max(
+                        rest.left_top(),
+                        Pos2::new(rest.right(), rest.top() + handle),
+                    ),
+                    ERect::from_min_max(
+                        Pos2::new(rest.left(), rest.bottom() - handle),
+                        rest.right_bottom(),
+                    ),
+                )
             } else {
-                if resp.drag_stopped()
-                    && let Some((fp, pos)) = self.dragging.take()
-                {
-                    let new = nearest_side(win, pos);
-                    if new != side {
-                        chosen = Some((fp, new));
-                    }
+                (
+                    ERect::from_min_max(
+                        rest.left_top(),
+                        Pos2::new(rest.left() + handle, rest.bottom()),
+                    ),
+                    ERect::from_min_max(
+                        Pos2::new(rest.right() - handle, rest.top()),
+                        rest.right_bottom(),
+                    ),
+                )
+            };
+            let body = ui.interact(rest, id, Sense::drag());
+            let r0 = ui.interact(h0, id.with("começo"), Sense::drag());
+            let r1 = ui.interact(h1, id.with("fim"), Sense::drag());
+            let resize_icon = if along_lr {
+                egui::CursorIcon::ResizeVertical
+            } else {
+                egui::CursorIcon::ResizeHorizontal
+            };
+            for (resp, kind) in [
+                (&r0, DragKind::Start),
+                (&r1, DragKind::End),
+                (&body, DragKind::Body),
+            ] {
+                if resp.drag_started() {
+                    let grab = pointer.map_or(Vec2::ZERO, |ptr| ptr - rest.center());
+                    self.dragging = Some(Drag {
+                        fingerprint: p.fingerprint.clone(),
+                        kind,
+                        grab,
+                    });
                 }
-                rest
-            };
-            if resp.hovered() || resp.dragged() {
-                ui.ctx().set_cursor_icon(if resp.dragged() {
-                    egui::CursorIcon::Grabbing
-                } else {
-                    egui::CursorIcon::Grab
-                });
+                if resp.hovered() || resp.dragged() {
+                    ui.ctx().set_cursor_icon(match kind {
+                        DragKind::Body if resp.dragged() => egui::CursorIcon::Grabbing,
+                        DragKind::Body => egui::CursorIcon::Grab,
+                        _ => resize_icon,
+                    });
+                }
             }
-            let fill = if peer.connected {
-                RED
-            } else {
-                GRAY.gamma_multiply(0.7)
+            let mine = drag.as_ref().filter(|d| d.fingerprint == p.fingerprint);
+            let any_dragged = body.dragged() || r0.dragged() || r1.dragged();
+            let any_stopped = body.drag_stopped() || r0.drag_stopped() || r1.drag_stopped();
+            // Para onde iria, com o ponteiro onde está.
+            let preview = match (mine, pointer) {
+                (Some(d), Some(ptr)) if any_dragged || any_stopped => {
+                    Some(drop_place(win, *current, d, ptr))
+                }
+                _ => None,
             };
+            if let Some(next) = preview {
+                if any_stopped {
+                    self.dragging = None;
+                    if next != *current {
+                        chosen = Some((p.fingerprint.clone(), next));
+                    }
+                } else {
+                    dragging_now = Some((*p, next, d_tile(mine, pointer, rest)));
+                    continue; // desenhado por último, por cima
+                }
+            }
+            draw_peer(&painter, rest, p, &res, 1.0, along_lr);
+        }
+        // O arrastado: a prévia de onde cai (contorno) e o computador seguindo o ponteiro.
+        if let Some((p, next, moving)) = dragging_now {
+            let target = tile(p, &next);
             painter.rect(
-                r,
-                CornerRadius::same(6),
-                fill,
-                Stroke::new(1.5, fill),
+                target,
+                CornerRadius::same(8),
+                RED.gamma_multiply(0.15),
+                Stroke::new(2.0, RED),
                 StrokeKind::Inside,
             );
-            let detail = match (peer.connected, peer.latency_ms) {
-                (true, Some(ms)) => format!("{ms} ms"),
-                (true, None) => "conectado".to_owned(),
-                (false, _) => "desconectado".to_owned(),
+            draw_peer(
+                &painter,
+                moving.unwrap_or(target),
+                p,
+                &res,
+                0.85,
+                matches!(next.side, Side::Left | Side::Right),
+            );
+            let pct = |f: f64| (f * 100.0).round() as i32;
+            let text = if next.start <= 0.0 && next.end >= 1.0 {
+                "a borda toda".to_owned()
+            } else {
+                format!("de {}% a {}% da borda", pct(next.start), pct(next.end))
             };
-            screen_label(&painter, r, &peer.name, &detail, Color32::WHITE);
+            painter.text(
+                canvas.center_bottom() - Vec2::new(0.0, 8.0),
+                Align2::CENTER_BOTTOM,
+                text,
+                FontId::proportional(12.0),
+                ui.visuals().weak_text_color(),
+            );
         }
         chosen
     }
+}
+
+/// O que está sendo arrastado na disposição.
+#[derive(Debug, Clone)]
+struct Drag {
+    fingerprint: String,
+    kind: DragKind,
+    /// Onde o ponteiro pegou, em relação ao centro do computador.
+    grab: Vec2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DragKind {
+    Body,
+    Start,
+    End,
+}
+
+/// Arrastando o corpo: o retângulo segue o ponteiro.
+fn d_tile(drag: Option<&Drag>, pointer: Option<Pos2>, rest: ERect) -> Option<ERect> {
+    let d = drag.filter(|d| d.kind == DragKind::Body)?;
+    Some(ERect::from_center_size(pointer? - d.grab, rest.size()))
+}
+
+/// Gruda nos pontos redondos (pontas, terços e metade) quando perto.
+fn snap(f: f64) -> f64 {
+    for t in [0.0, 1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0, 0.25, 0.75] {
+        if (f - t).abs() < 0.03 {
+            return t;
+        }
+    }
+    f
+}
+
+/// O lugar novo, com o ponteiro em `ptr`.
+fn drop_place(win: ERect, current: Place, d: &Drag, ptr: Pos2) -> Place {
+    let along = |side: Side, pos: Pos2| -> f64 {
+        match side {
+            Side::Left | Side::Right => ((pos.y - win.top()) / win.height()) as f64,
+            Side::Top | Side::Bottom => ((pos.x - win.left()) / win.width()) as f64,
+        }
+    };
+    match d.kind {
+        DragKind::Body => {
+            let center = ptr - d.grab;
+            let side = nearest_side(win, center);
+            let len = current.end - current.start;
+            let start = snap((along(side, center) - len / 2.0).clamp(0.0, 1.0 - len));
+            let start = if (snap(start + len) - (start + len)).abs() > 0.0 {
+                snap(start + len) - len
+            } else {
+                start
+            };
+            Place {
+                side,
+                start: start.clamp(0.0, 1.0 - len),
+                end: (start + len).clamp(len, 1.0),
+            }
+            .normalized()
+        }
+        DragKind::Start => Place {
+            start: snap(along(current.side, ptr)).min(current.end - 0.1),
+            ..current
+        }
+        .normalized(),
+        DragKind::End => Place {
+            end: snap(along(current.side, ptr)).max(current.start + 0.1),
+            ..current
+        }
+        .normalized(),
+    }
+}
+
+/// Um computador na disposição: cor de conectado, nome, resolução e latência.
+fn draw_peer(
+    painter: &egui::Painter,
+    r: ERect,
+    p: &crate::ipc::PeerInfo,
+    res: &dyn Fn(Option<Rect>) -> Option<String>,
+    alpha: f32,
+    along_lr: bool,
+) {
+    let fill = if p.connected {
+        RED
+    } else {
+        GRAY.gamma_multiply(0.75)
+    };
+    painter.rect_filled(
+        r.translate(Vec2::new(0.0, 2.0)),
+        CornerRadius::same(8),
+        Color32::from_black_alpha((40.0 * alpha) as u8),
+    );
+    painter.rect(
+        r,
+        CornerRadius::same(8),
+        fill.gamma_multiply(alpha),
+        Stroke::new(1.0, Color32::from_white_alpha(40)),
+        StrokeKind::Inside,
+    );
+    // As pontas que puxam: dois tracinhos discretos.
+    let grip = Color32::from_white_alpha(110);
+    // Nas bordas da esquerda e da direita a tela cresce para cima e para baixo.
+    let (a, b) = if along_lr {
+        (
+            [
+                r.center_top() + Vec2::new(-8.0, 4.0),
+                r.center_top() + Vec2::new(8.0, 4.0),
+            ],
+            [
+                r.center_bottom() + Vec2::new(-8.0, -4.0),
+                r.center_bottom() + Vec2::new(8.0, -4.0),
+            ],
+        )
+    } else {
+        (
+            [
+                r.left_center() + Vec2::new(4.0, -8.0),
+                r.left_center() + Vec2::new(4.0, 8.0),
+            ],
+            [
+                r.right_center() + Vec2::new(-4.0, -8.0),
+                r.right_center() + Vec2::new(-4.0, 8.0),
+            ],
+        )
+    };
+    painter.line_segment(a, Stroke::new(2.0, grip));
+    painter.line_segment(b, Stroke::new(2.0, grip));
+    let detail = match (p.connected, p.latency_ms) {
+        (true, Some(ms)) => format!("{} · {ms} ms", res(p.screen).unwrap_or_default()),
+        (true, None) => res(p.screen).unwrap_or_else(|| "conectado".into()),
+        (false, _) => "desconectado".to_owned(),
+    };
+    screen_label(painter, r, &p.name, &detail, Color32::WHITE);
 }
 
 fn nearest_side(win: ERect, pos: Pos2) -> Side {

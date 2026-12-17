@@ -42,10 +42,9 @@ use windows::{
 };
 
 use super::{
-    ALL, ClientId, Platform,
+    ALL, ClientId, Place, Platform,
     focus::{Focus, Out},
 };
-use crate::config::Side;
 use crate::{
     config::ServerConfig,
     keymap::{self, ev},
@@ -204,10 +203,10 @@ pub fn start(cfg: &ServerConfig) -> Result<(Arc<dyn Platform>, Events)> {
     Ok((Arc::new(WinPlatform), rx))
 }
 
-/// Muda o lado de um cliente na hora.
-pub fn set_side(id: ClientId, side: Side) {
+/// Muda onde um cliente encosta, na hora.
+pub fn set_place(id: ClientId, place: Place) {
     if let Some(hooks) = HOOKS.get() {
-        let out = hooks.focus.lock().unwrap().set_side(id, side);
+        let out = hooks.focus.lock().unwrap().set_place(id, place);
         apply(hooks, out);
     }
 }
@@ -474,7 +473,7 @@ fn handle_mouse(hooks: &Hooks, message: u32, info: &MSLLHOOKSTRUCT) -> bool {
 struct WinPlatform;
 
 impl Platform for WinPlatform {
-    fn set_client(&self, id: ClientId, client: Option<(Rect, Side)>) {
+    fn set_client(&self, id: ClientId, client: Option<(Rect, Place)>) {
         if let Some(hooks) = HOOKS.get() {
             let out = hooks.focus.lock().unwrap().set_client(id, client);
             apply(hooks, out);
