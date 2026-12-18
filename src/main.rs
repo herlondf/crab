@@ -60,6 +60,14 @@ enum Command {
     /// A tela do computador com o foco (aberta pelo servidor).
     #[command(hide = true)]
     Tela,
+    /// Diagnóstico: captura a tela deste computador e grava um quadro (com o Crab parado).
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    TelaTeste {
+        /// Arquivo do quadro.
+        #[arg(default_value = "/tmp/crab-tela.jpg")]
+        saida: std::path::PathBuf,
+    },
     /// Mostra a placa de rede escolhida, o certificado e os pares.
     Info,
     /// Envia arquivos ou pastas ao outro computador (ele pergunta onde salvar).
@@ -243,6 +251,20 @@ async fn run(command: Command) -> Result<()> {
             run_client(&cfg).await
         }
         Command::Info => info(&cfg),
+        #[cfg(target_os = "linux")]
+        Command::TelaTeste { saida } => {
+            let portal = linux::portal::PortalSession::open(true).await?;
+            let capture = portal.capture.context("o portal não liberou a tela")?;
+            let mut running = capture.start(screen::THUMB).await?;
+            println!("esperando um quadro (10 s)…");
+            tokio::time::timeout(std::time::Duration::from_secs(10), running.frames.changed())
+                .await
+                .context("nenhum quadro em 10 s")??;
+            let jpeg = running.frames.borrow().clone().context("quadro vazio")?;
+            std::fs::write(&saida, &*jpeg)?;
+            println!("quadro de {} bytes em {}", jpeg.len(), saida.display());
+            Ok(())
+        }
         Command::Rede { testar, otimizar } => rede(testar, otimizar).await,
         Command::Enviar { caminhos } => enviar(caminhos).await,
         Command::Unpair => {

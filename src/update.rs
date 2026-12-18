@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 
 pub const REPO: &str = "herlondf/crab";
 const CHECKSUMS: &str = "SHA256SUMS";
-const CHECK_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
+const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 /// Espera depois de iniciar, para não disputar a rede com a conexão.
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 
@@ -46,11 +46,14 @@ pub struct UpdateState {
     pub available: Option<String>,
     /// Andamento ("Baixando…", "Instalando…") ou o erro da última tentativa.
     pub status: Option<String>,
+    /// Resultado de "Procurar atualização" (a busca pedida pelo usuário).
+    pub note: Option<String>,
 }
 
 static STATE: Mutex<UpdateState> = Mutex::new(UpdateState {
     available: None,
     status: None,
+    note: None,
 });
 static LATEST: Mutex<Option<Release>> = Mutex::new(None);
 
@@ -161,7 +164,23 @@ pub fn check() -> Result<Option<String>> {
     Ok(found)
 }
 
-/// Procura atualização ao iniciar e a cada 4 horas, enquanto o serviço viver.
+/// "Procurar atualização" (janela ou bandeja): busca agora e deixa o resultado em `note`.
+pub fn check_now() {
+    STATE.lock().unwrap().note = Some("Procurando atualização…".into());
+    std::thread::spawn(|| {
+        let note = match check() {
+            Ok(Some(_)) => None, // a faixa de "versão nova" aparece
+            Ok(None) => Some(format!(
+                "O Crab está atualizado (versão {})",
+                env!("CARGO_PKG_VERSION")
+            )),
+            Err(err) => Some(format!("Não deu para procurar: {err:#}")),
+        };
+        STATE.lock().unwrap().note = note;
+    });
+}
+
+/// Procura atualização ao iniciar e a cada hora, enquanto o serviço viver.
 pub fn spawn_checker() {
     tokio::spawn(async {
         tokio::time::sleep(FIRST_CHECK).await;

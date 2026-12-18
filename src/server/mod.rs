@@ -496,7 +496,7 @@ impl Server {
                 .find(|(_, c)| c.fingerprint == fingerprint)
                 .map(|(&id, _)| id)
                 .context("conexão de tela de um computador sem sessão")?;
-            debug!(%peer_addr, "conexão da tela");
+            info!(%peer_addr, "conexão da tela aberta");
             loop {
                 match timeout(Duration::from_secs(30), proto::read_msg(&mut tls)).await {
                     Ok(Ok(Some(Msg::Frame { jpeg }))) => crate::screen::publish(id, jpeg),
@@ -934,6 +934,7 @@ impl crate::service::Backend for Control {
             elevated: elevated_state(),
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
+            update_note: crate::update::state().note,
         }
     }
 
@@ -964,6 +965,7 @@ impl crate::service::Backend for Control {
                 std::process::exit(0);
             }
             Cmd::Update => crate::update::start_update(),
+            Cmd::CheckUpdate => crate::update::check_now(),
             Cmd::Elevate => {
                 #[cfg(windows)]
                 std::thread::spawn(|| {

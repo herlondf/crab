@@ -144,7 +144,7 @@ troca, esquecer, log, sair). No GNOME a bandeja precisa da extensão AppIndicato
 
 Para um computador longe da vista (um notebook fechado num canto, por exemplo):
 
-1. No Crab **dele**, em Preferências, ligue **Mostrar a tela deste computador no Windows**. O
+1. No Crab **dele**, em Preferências, ligue **Mostrar a tela deste computador no servidor**. O
    Crab reinicia e o sistema pede, uma vez, para compartilhar a tela junto com o controle.
 2. Ao entrar nele (borda ou `ScrollLock`), a tela dele aparece numa **miniatura** no canto de
    baixo à direita do Windows, por cima de tudo e sem tirar o foco de nada.

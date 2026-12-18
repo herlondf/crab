@@ -77,6 +77,8 @@ pub struct State {
     pub update_available: Option<String>,
     /// Andamento ou erro da atualização.
     pub update_status: Option<String>,
+    /// Resultado de "Procurar atualização".
+    pub update_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,6 +166,8 @@ pub enum Cmd {
     WatchScreen,
     /// Servidor: onde um cliente encosta (impressão digital, lado, começo e fim do trecho).
     SetPeerPlace(String, Side, f64, f64),
+    /// Procurar atualização agora.
+    CheckUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -467,6 +471,7 @@ mod tests {
             elevated: Some(true),
             update_available: Some("0.5.0".into()),
             update_status: None,
+            update_note: None,
         };
         let (mut a, mut b) = tokio::io::duplex(1 << 16);
         write_frame(&mut a, &Event::State(Box::new(state.clone())))
