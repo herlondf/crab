@@ -73,28 +73,30 @@ fi
 if [ "${CRAB_SEM_TELA:-0}" != 1 ]; then
     if command -v gst-inspect-1.0 >/dev/null 2>&1 &&
         gst-inspect-1.0 pipewiresrc >/dev/null 2>&1 &&
-        gst-inspect-1.0 jpegenc >/dev/null 2>&1; then
+        gst-inspect-1.0 jpegenc >/dev/null 2>&1 &&
+        gst-inspect-1.0 pulsesrc >/dev/null 2>&1 &&
+        command -v pactl >/dev/null 2>&1; then
         :
     else
         sudo=""
         [ "$(id -u)" = 0 ] || sudo="sudo"
         if command -v apt-get >/dev/null 2>&1; then
-            pkgs="gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-base gstreamer1.0-tools"
+            pkgs="gstreamer1.0-pipewire gstreamer1.0-plugins-good gstreamer1.0-plugins-base gstreamer1.0-tools pulseaudio-utils"
             cmd="$sudo apt-get install -y $pkgs"
         elif command -v dnf >/dev/null 2>&1; then
-            pkgs="pipewire-gstreamer gstreamer1-plugins-good gstreamer1-plugins-base gstreamer1"
+            pkgs="pipewire-gstreamer gstreamer1-plugins-good gstreamer1-plugins-base gstreamer1 pulseaudio-utils"
             cmd="$sudo dnf install -y $pkgs"
         elif command -v zypper >/dev/null 2>&1; then
-            pkgs="pipewire-gstreamer gstreamer-plugins-good gstreamer-plugins-base gstreamer-utils"
+            pkgs="pipewire-gstreamer gstreamer-plugins-good gstreamer-plugins-base gstreamer-utils pulseaudio-utils"
             cmd="$sudo zypper --non-interactive install $pkgs"
         elif command -v pacman >/dev/null 2>&1; then
-            pkgs="gst-plugin-pipewire gst-plugins-good gst-plugins-base gstreamer"
+            pkgs="gst-plugin-pipewire gst-plugins-good gst-plugins-base gstreamer libpulse"
             cmd="$sudo pacman -S --needed --noconfirm $pkgs"
         else
             cmd=""
         fi
         if [ -n "$cmd" ]; then
-            info "Instalando o GStreamer do PipeWire (para mostrar a tela no servidor; pede a senha)…"
+            info "Instalando o GStreamer e o pactl (tela e som no servidor; pede a senha)…"
             # Lido do terminal: o script pode estar vindo por um pipe (curl | sh).
             if sh -c "$cmd" </dev/tty; then
                 :
@@ -112,6 +114,7 @@ info "Pronto. Abra o Crab pelo menu de aplicativos (busque por \"crab\")."
 echo "   Na primeira vez o sistema pede permissão para controlar o teclado e o mouse: aceite."
 echo "   O servidor mostra um código de 6 dígitos para confirmar o pareamento."
 echo "   Para ver a tela deste computador no servidor: Preferências → Mostrar a tela deste computador no servidor."
+echo "   Para usar o som e o microfone do servidor: Preferências → Usar o som e o microfone do servidor."
 if command -v gnome-shell >/dev/null 2>&1; then
     echo "   GNOME: para o ícone na bandeja, ative a extensão AppIndicator (gnome-shell-extension-appindicator)."
 fi

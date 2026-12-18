@@ -485,6 +485,56 @@ impl Server {
             debug!(%peer_addr, client_sends, "conexão de dados");
             return crate::files::serve_data(&mut tls, offer, client_sends).await;
         }
+        // Conexão de áudio: o som do cliente vem; o microfone daqui vai.
+        if let Some(Msg::AudioOpen) = hello {
+            let (id, name) = self
+                .control
+                .clients
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, c)| c.fingerprint == fingerprint)
+                .map(|(&id, c)| (id, c.name.clone()))
+                .context("conexão de áudio de um computador sem sessão")?;
+            let audio = crate::audio::server::register(id, &name)?;
+            let mut mic = audio.mic.resubscribe();
+            info!(%peer_addr, %name, "conexão de áudio aberta");
+            let (mut rd, mut wr) = tokio::io::split(tls);
+            let reader = async {
+                loop {
+                    match timeout(Duration::from_secs(30), proto::read_msg(&mut rd)).await {
+                        Ok(Ok(Some(Msg::Audio { data }))) => audio.push(&data),
+                        Ok(Ok(Some(_))) => {}
+                        Ok(Ok(None)) => return Ok(()),
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => bail!("a conexão de áudio parou"),
+                    }
+                }
+            };
+            let writer = async {
+                loop {
+                    match mic.recv().await {
+                        Ok(pcm) => {
+                            timeout(
+                                WRITE_TIMEOUT,
+                                proto::write_msg(&mut wr, &Msg::Audio { data: pcm.to_vec() }),
+                            )
+                            .await
+                            .context("o cliente parou de receber o microfone")??;
+                        }
+                        // Ficou para trás: segue com os mais novos.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => return Ok::<(), anyhow::Error>(()),
+                    }
+                }
+            };
+            let result = tokio::select! {
+                r = reader => r,
+                r = writer => r,
+            };
+            info!(%name, "conexão de áudio fechada");
+            return result;
+        }
         // Conexão da tela: quadros de um cliente conectado.
         if let Some(Msg::StreamOpen) = hello {
             let id = self
@@ -930,6 +980,7 @@ impl crate::service::Backend for Control {
             net: Some(ipc::NetView::now(&self.net)),
             files: Some(crate::files::ipc_view()),
             share_screen: None,
+            share_audio: None,
             screen: crate::screen::view(),
             elevated: elevated_state(),
             update_available: crate::update::state().available,
@@ -1008,7 +1059,7 @@ impl crate::service::Backend for Control {
                     Err(err) => warn!("não deu para gravar: {err:#}"),
                 }
             }
-            Cmd::SetShareScreen(_) | Cmd::WatchScreen => {}
+            Cmd::SetShareScreen(_) | Cmd::WatchScreen | Cmd::SetShareAudio(_) => {}
         }
     }
 }

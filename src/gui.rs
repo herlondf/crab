@@ -1039,6 +1039,26 @@ impl App {
                     ui.label(RichText::new(note).weak());
                 }
             });
+            if let Some(share) = &s.share_audio {
+                let mut on = share.on;
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut on, "Usar o som e o microfone do servidor")
+                        .on_hover_text(
+                            "O som deste computador toca na saída de áudio do servidor (ex.: o headset dele), e o microfone do servidor aparece aqui como \"Crab\". Enquanto ligado, a saída e o microfone \"Crab\" são os padrões deste computador. O Crab reinicia.",
+                        )
+                        .changed()
+                    {
+                        self.send(Cmd::SetShareAudio(on));
+                    }
+                    if share.on && !share.ready {
+                        ui.label(
+                            RichText::new("sem áudio: veja o log (falta o pactl ou o GStreamer?)")
+                                .color(AMBER),
+                        );
+                    }
+                });
+            }
             if let Some(share) = &s.share_screen {
                 let mut on = share.on;
                 ui.horizontal(|ui| {

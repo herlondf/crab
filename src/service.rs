@@ -192,6 +192,7 @@ mod tests {
                 net: None,
                 files: None,
                 share_screen: None,
+                share_audio: None,
                 screen: None,
                 elevated: None,
                 update_available: None,

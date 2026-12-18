@@ -68,6 +68,8 @@ pub struct State {
     pub files: Option<FilesView>,
     /// Cliente: mostrar a tela deste computador no servidor.
     pub share_screen: Option<ShareScreen>,
+    /// Cliente: usar o som e o microfone do servidor (mesmo formato: ligado e funcionando).
+    pub share_audio: Option<ShareScreen>,
     /// Servidor: a tela que a janela da tela mostra agora.
     pub screen: Option<crate::screen::ScreenView>,
     /// Servidor no Windows: roda como administrador? (Sem isso, programas elevados ficam
@@ -168,6 +170,8 @@ pub enum Cmd {
     SetPeerPlace(String, Side, f64, f64),
     /// Procurar atualização agora.
     CheckUpdate,
+    /// Cliente: usar o som e o microfone do servidor (reinicia o Crab).
+    SetShareAudio(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -467,6 +471,7 @@ mod tests {
             net: None,
             files: None,
             share_screen: None,
+            share_audio: None,
             screen: None,
             elevated: Some(true),
             update_available: Some("0.5.0".into()),
