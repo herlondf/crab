@@ -27,7 +27,7 @@ impl Status {
     pub fn text(&self) -> String {
         match self {
             Status::Starting => "Iniciando…".into(),
-            Status::Waiting { addr } => format!("Esperando o Fedora em {addr}"),
+            Status::Waiting { addr } => format!("Esperando conexões em {addr}"),
             Status::Searching => "Procurando o servidor…".into(),
             Status::Paused => "Pausado".into(),
             Status::Pairing { peer, code } => format!("Pareando com {peer}: código {code}"),

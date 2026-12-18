@@ -128,8 +128,8 @@ jobs:
           {
             echo "## Instalar"
             echo
-            echo "- **Windows** (servidor, onde ficam o teclado e o mouse): baixe e rode \`crab-windows-x86_64-setup.exe\`. Ele instala sem pedir administrador, põe o Crab no menu Iniciar, liga o início com o Windows, libera o firewall (só esse passo pede permissão) e abre o Crab no fim. O instalador não é assinado: o SmartScreen pede \"Mais informações → Executar assim mesmo\". Quem preferir o programa solto: \`crab-windows-x86_64.zip\` e \`crab.exe install\`."
-            echo "- **Fedora** (cliente, Wayland): extraia \`crab-linux-x86_64.tar.gz\` e rode \`./crab install\` (copia para \`~/.local/bin\`, põe o Crab no menu de aplicativos e liga o serviço). Abra o Crab pelo menu para ver a janela e parear."
+            echo "- **Windows** (servidor: onde ficam o teclado e o mouse): baixe e rode \`crab-windows-x86_64-setup.exe\`. Ele instala sem pedir administrador, põe o Crab no menu Iniciar, liga o início com o Windows, libera o firewall (só esse passo pede permissão) e abre o Crab no fim. O instalador não é assinado: o SmartScreen pede \"Mais informações → Executar assim mesmo\". Quem preferir o programa solto: \`crab-windows-x86_64.zip\` e \`crab.exe install\`."
+            echo "- **Linux** (cliente, Wayland): \`curl -fsSL https://raw.githubusercontent.com/herlondf/crab/main/install.sh | sh\`, ou extraia \`crab-linux-x86_64.tar.gz\` e rode \`./crab install\` (copia para \`~/.local/bin\`, põe o Crab no menu de aplicativos e liga o serviço). Abra o Crab pelo menu para ver a janela e parear."
             echo
             echo "Pela linha de comando: \`gh release download v$v -R $GITHUB_REPOSITORY\`. Confira os arquivos com \`SHA256SUMS\`."
             echo

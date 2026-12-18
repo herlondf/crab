@@ -344,11 +344,11 @@ impl App {
                         "Este computador: {} · {}",
                         s.name,
                         match s.role {
-                            Role::Server => "Windows, servidor (o teclado e o mouse ficam aqui)",
-                            Role::Client => "Linux, cliente (usa o teclado e o mouse do Windows)",
+                            Role::Server => "servidor (o teclado e o mouse ficam aqui)",
+                            Role::Client => "cliente (usa o teclado e o mouse do servidor)",
                         }
                     ),
-                    None => "Um teclado e um mouse para dois computadores".into(),
+                    None => "Um teclado e um mouse para vários computadores".into(),
                 };
                 ui.label(RichText::new(sub).weak());
             });
@@ -482,7 +482,7 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new(format!(
-                            "\"{peer}\" quer usar o teclado e o mouse deste Windows"
+                            "\"{peer}\" quer usar o teclado e o mouse deste computador"
                         ))
                         .size(15.0)
                         .strong(),
@@ -516,7 +516,7 @@ impl App {
                 .num_columns(2)
                 .spacing([16.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label("Endereço deste Windows");
+                    ui.label("Endereço deste computador");
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&s.address).monospace().strong());
                         if ui
@@ -552,7 +552,7 @@ impl App {
             }
             ui.label(
                 RichText::new(
-                    "Os outros computadores acham este Windows sozinhos na rede. Se algum não achar, use o endereço acima no Crab dele.",
+                    "Os outros computadores acham este sozinhos na rede. Se algum não achar, use o endereço acima no Crab dele.",
                 )
                 .weak(),
             );
@@ -590,7 +590,7 @@ impl App {
         section(ui, "Computadores pareados", |ui| {
             if s.peers.is_empty() {
                 ui.label(
-                    RichText::new("Nenhum ainda. Abra o Crab no outro computador (Fedora, Debian...): aqui aparece uma caixa com o código para confirmar.")
+                    RichText::new("Nenhum ainda. Abra o Crab no outro computador: aqui aparece uma caixa com o código para confirmar.")
                         .weak(),
                 );
             }
@@ -614,7 +614,7 @@ impl App {
                     };
                     if ui
                         .button(label)
-                        .on_hover_text("Pausado, o teclado e o mouse do Windows não chegam aqui")
+                        .on_hover_text("Pausado, o teclado e o mouse do servidor não chegam aqui")
                         .clicked()
                     {
                         self.send(Cmd::SetPaused(next));
@@ -672,7 +672,7 @@ impl App {
         section(ui, "Servidor pareado", |ui| {
             if s.peers.is_empty() {
                 ui.label(
-                    RichText::new("Nenhum. Na primeira conexão, confira o código que aparece aqui e no Windows.")
+                    RichText::new("Nenhum. Na primeira conexão, confira o código que aparece aqui e no servidor.")
                         .weak(),
                 );
             }
@@ -730,7 +730,7 @@ impl App {
             ui.horizontal(|ui| {
                 let send = ui
                     .add_enabled(f.available, egui::Button::new("Enviar arquivos…"))
-                    .on_disabled_hover_text("Conecte os dois computadores para enviar");
+                    .on_disabled_hover_text("Conecte outro computador para enviar");
                 if send.clicked() {
                     self.send(Cmd::SendFiles);
                 }
@@ -901,7 +901,7 @@ impl App {
                         connected && !running,
                         egui::Button::new("Testar a rede (30 s)"),
                     )
-                    .on_disabled_hover_text("Conecte os dois computadores para testar");
+                    .on_disabled_hover_text("Conecte outro computador para testar");
                 if button.clicked() {
                     self.send(Cmd::NetTest);
                 }
@@ -1265,7 +1265,7 @@ impl App {
         screen_label(
             &painter,
             win,
-            "Windows",
+            "Este computador",
             &format!("{}  {}", s.name, res(s.local_screen).unwrap_or_default()),
             ui.visuals().text_color(),
         );

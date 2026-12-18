@@ -239,7 +239,7 @@ pub fn guard_elevated_foreground() -> bool {
     apply(hooks, out);
     if !WARNED.swap(true, Ordering::Relaxed) {
         warn!(
-            "uma janela aberta como administrador ganhou o foco: o Crab sem privilégios não vê o teclado dela; o foco voltou ao Windows. Use \"Corrigir\" na janela do Crab."
+            "uma janela aberta como administrador ganhou o foco: o Crab sem privilégios não vê o teclado dela; o foco voltou a este computador. Use \"Corrigir\" na janela do Crab."
         );
     }
     true
@@ -493,7 +493,7 @@ impl Platform for WinPlatform {
             return false;
         }
         let text = HSTRING::from(format!(
-            "O computador \"{name}\" quer usar o teclado e o mouse deste Windows.\n\n\
+            "O computador \"{name}\" quer usar o teclado e o mouse deste computador.\n\n\
              Código: {code}\n\n\
              Confira se o mesmo código aparece no outro computador. Aceitar?"
         ));

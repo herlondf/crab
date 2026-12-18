@@ -420,7 +420,7 @@ pub async fn serve(
             }
         }
         // Esta conta saiu da tela: larga a porta e o Fedora (que reconecta na conta nova).
-        info!("esta conta do Windows saiu da tela; o Crab dela solta o Fedora");
+        info!("esta conta do Windows saiu da tela; o Crab dela solta os outros computadores");
         drop(listener);
         drop(announce);
         for (_, c) in std::mem::take(&mut *control.clients.lock().unwrap()) {

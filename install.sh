@@ -65,7 +65,7 @@ info "Instalando…"
 if command -v gnome-shell >/dev/null 2>&1; then
     v=$(gnome-shell --version 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)
     if [ -n "$v" ] && [ "$v" -lt 46 ]; then
-        aviso "GNOME $v: o Crab precisa do GNOME 46 ou mais novo (ex.: Debian 13) para receber o teclado e o mouse."
+        aviso "GNOME $v: o Crab precisa do GNOME 46 ou mais novo para receber o teclado e o mouse."
     fi
 fi
 
@@ -99,7 +99,7 @@ if [ "${CRAB_SEM_TELA:-0}" != 1 ]; then
             if sh -c "$cmd" </dev/tty; then
                 :
             else
-                aviso "não deu para instalar o GStreamer. Sem ele, só a tela não vai para o Windows. Rode depois: $cmd"
+                aviso "não deu para instalar o GStreamer. Sem ele, só a tela não vai para o servidor. Rode depois: $cmd"
             fi
         else
             aviso "instale o GStreamer com o plugin do PipeWire (pipewiresrc) para mostrar a tela no servidor"
@@ -110,7 +110,7 @@ fi
 echo
 info "Pronto. Abra o Crab pelo menu de aplicativos (busque por \"crab\")."
 echo "   Na primeira vez o sistema pede permissão para controlar o teclado e o mouse: aceite."
-echo "   O Windows mostra um código de 6 dígitos para confirmar o pareamento."
+echo "   O servidor mostra um código de 6 dígitos para confirmar o pareamento."
 echo "   Para ver a tela deste computador no servidor: Preferências → Mostrar a tela deste computador no servidor."
 if command -v gnome-shell >/dev/null 2>&1; then
     echo "   GNOME: para o ícone na bandeja, ative a extensão AppIndicator (gnome-shell-extension-appindicator)."
