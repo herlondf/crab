@@ -384,6 +384,13 @@ async fn find_server(server: &str, pinned: Option<&Peer>) -> Result<(SocketAddr,
     )
     .await?;
     let Some(first) = found.first() else {
+        // A busca não achou: tenta onde o servidor pareado estava da última vez.
+        if let Some(p) = pinned
+            && let Some(addr) = p.addr.as_deref().and_then(|a| config::parse_addr(a).ok())
+        {
+            debug!(%addr, "a busca na rede não achou o servidor; tentando o último endereço");
+            return Ok((addr, p.name.clone()));
+        }
         return Err(NotFound.into());
     };
     if pinned.is_none() && found.len() > 1 {
@@ -488,11 +495,20 @@ async fn connect_once(
             start: None,
             end: None,
             screen: None,
+            addr: None,
         });
         peers.save()?;
         info!(server = %server_name, "pareado");
     }
     info!(server = %server_name, %addr, "conectado");
+    // Guarda onde o servidor estava, para quando a busca na rede falhar.
+    if let Ok(mut peers) = Peers::load()
+        && let Some(s) = peers.server.as_mut()
+        && s.addr.as_deref() != Some(&addr.to_string())
+    {
+        s.addr = Some(addr.to_string());
+        let _ = peers.save();
+    }
     // Arquivos só com servidor que entende (Crab antigo derrubaria a conexão).
     while files_out.try_recv().is_ok() {} // pedidos de antes da conexão não valem
     let files_ok = features >= proto::FILES_SINCE;

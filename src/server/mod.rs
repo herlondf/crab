@@ -689,6 +689,7 @@ impl Server {
             start: None,
             end: None,
             screen: None,
+            addr: None,
         });
         peers.save()?;
         info!(%name, "pareado");

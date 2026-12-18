@@ -256,6 +256,10 @@ pub struct Peer {
     /// Servidor: a tela dele da última vez que conectou (para a disposição).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<proto::Rect>,
+    /// Cliente: onde o servidor estava da última vez (`IP:porta`). Usado quando a busca na
+    /// rede (mDNS) não acha ninguém: no Wi-Fi com mesh o anúncio às vezes não chega.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
 }
 
 impl Peers {
