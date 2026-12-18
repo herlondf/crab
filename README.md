@@ -157,6 +157,25 @@ miniatura vai a 4 quadros por segundo e a tela cheia a 12, em JPEG, por uma cone
 Debian/Ubuntu `sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good`; Fedora
 `sudo dnf install pipewire-gstreamer` (o KDE e o GNOME costumam já ter).
 
+#### Som e microfone do servidor
+
+Para usar o headset e o microfone ligados no servidor também nos outros computadores (ex.: uma
+chamada no Linux com o microfone USB e o fone Bluetooth do Windows):
+
+1. No Crab **do outro computador**, em Preferências, ligue **Usar o som e o microfone do
+   servidor**. O Crab reinicia.
+2. Ali aparecem a saída **"Crab (som no servidor)"** e o microfone **"Crab (microfone do
+   servidor)"**, que viram os padrões enquanto a opção estiver ligada (desligar volta os de
+   antes).
+3. O som desse computador toca na saída padrão do servidor, **sempre**, misturado com o som do
+   próprio servidor e dos outros computadores. O microfone padrão do servidor chega como o
+   microfone "Crab".
+
+O áudio vai sem compressão (PCM 48 kHz; cerca de 1,5 Mbit/s nos dois sentidos), por uma conexão
+própria. Quem toca guarda 60 ms antes de começar, para os picos do Wi-Fi não virarem cortes.
+Precisa do `pactl` (pulseaudio-utils) e do GStreamer no Linux; o script de instalação cuida
+disso. Por enquanto o servidor precisa ser Windows.
+
 #### Arquivos
 
 - Ao copiar arquivos, vai para o outro lado só a lista de nomes. O conteúdo só atravessa depois

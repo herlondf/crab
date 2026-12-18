@@ -13,13 +13,17 @@ pub const VERSION: u16 = 1;
 /// Vai no `Welcome`: a partir de 2 o servidor entende arquivos (`FilesOffer` e companhia). O
 /// cliente continua mandando `VERSION` no `Hello`, para não ser recusado por servidor antigo.
 /// 3: também a tela (miniatura e tela cheia, `ScreenShare` e companhia).
-pub const FEATURES: u16 = 3;
+/// 4: também o som e o microfone (`AudioOpen`, `Audio`).
+pub const FEATURES: u16 = 4;
 /// Versão do `Welcome` a partir da qual o servidor entende arquivos.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
 pub const FILES_SINCE: u16 = 2;
 /// Versão do `Welcome` a partir da qual o servidor mostra a tela dos clientes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const SCREEN_SINCE: u16 = 3;
+/// Versão do `Welcome` a partir da qual o servidor toca o som e manda o microfone.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const AUDIO_SINCE: u16 = 4;
 
 /// Porta TCP padrão.
 pub const PORT: u16 = 24801;
@@ -167,6 +171,15 @@ pub enum Msg {
     /// Um quadro da tela, em JPEG (na conexão de tela).
     Frame {
         jpeg: Vec<u8>,
+    },
+
+    // ---- Som e microfone (só entre lados com `FEATURES` >= 4; ver `audio.rs`)
+    /// Primeira mensagem de uma conexão de áudio, no lugar do `Hello`.
+    AudioOpen,
+    /// 20 ms de áudio (PCM 16 bits, 48 kHz): o som do cliente (estéreo) ou o microfone do
+    /// servidor (mono).
+    Audio {
+        data: Vec<u8>,
     },
 }
 

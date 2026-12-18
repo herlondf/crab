@@ -85,6 +85,10 @@ pub struct Control {
     screens: std::sync::Mutex<Vec<crate::proto::Rect>>,
     /// Mostrar a tela deste computador no servidor (config.toml).
     share_screen: bool,
+    /// Usar o som e o microfone do servidor (config.toml).
+    share_audio: bool,
+    /// O som e o microfone estão prontos (pactl e GStreamer).
+    audio_ready: std::sync::atomic::AtomicBool,
     /// A tela está pronta para ser mostrada (portal e GStreamer ok).
     screen_ready: std::sync::atomic::AtomicBool,
 }
@@ -101,6 +105,8 @@ impl Control {
             net: Default::default(),
             screens: std::sync::Mutex::new(Vec::new()),
             share_screen: cfg.share_screen,
+            share_audio: cfg.share_audio,
+            audio_ready: Default::default(),
             screen_ready: Default::default(),
         })
     }
@@ -140,6 +146,7 @@ impl Control {
     /// Sai do Crab. Como serviço, para o serviço (senão o systemd o reiniciaria).
     pub fn quit(&self) -> ! {
         info!("saindo");
+        crate::audio::client::cleanup_stale();
         if std::env::var_os("INVOCATION_ID").is_some() {
             let _ = std::process::Command::new("systemctl")
                 .args(["--user", "stop", "crab.service"])
@@ -188,6 +195,10 @@ impl crate::service::Backend for Control {
                 on: self.share_screen,
                 ready: self.screen_ready.load(std::sync::atomic::Ordering::Relaxed),
             }),
+            share_audio: Some(crate::ipc::ShareScreen {
+                on: self.share_audio,
+                ready: self.audio_ready.load(std::sync::atomic::Ordering::Relaxed),
+            }),
             screen: None,
             elevated: None,
             update_available: crate::update::state().available,
@@ -232,6 +243,19 @@ impl crate::service::Backend for Control {
             | Cmd::SetPeerStream(..)
             | Cmd::WatchScreen
             | Cmd::SetPeerPlace(..) => {}
+            Cmd::SetShareAudio(on) => {
+                config::update(|c| c.client.share_audio = on);
+                info!(on, "som e microfone do servidor: reiniciando o Crab");
+                if std::env::var_os("INVOCATION_ID").is_some() {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(500));
+                        crate::audio::client::cleanup_stale();
+                        std::process::exit(0);
+                    });
+                } else {
+                    warn!("feche e abra o Crab para valer");
+                }
+            }
             Cmd::SetShareScreen(on) => {
                 config::update(|c| c.client.share_screen = on);
                 info!(on, "mostrar a tela no servidor: reiniciando o Crab");
@@ -285,6 +309,15 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
     control
         .screen_ready
         .store(capture.is_some(), std::sync::atomic::Ordering::Relaxed);
+    // O som: dispositivos que sobraram de uma saída sem limpeza saem sempre.
+    crate::audio::client::cleanup_stale();
+    let audio_ok = (control.share_audio || crate::audio::client::test_mode())
+        && tokio::task::spawn_blocking(crate::audio::client::tools_ok)
+            .await
+            .unwrap_or(false);
+    control
+        .audio_ready
+        .store(audio_ok, std::sync::atomic::Ordering::Relaxed);
     info!(screens = ?injector.screens(), "injeção pronta");
     *control.screens.lock().unwrap() = injector.screens();
     let mut clip_changes = clipboard.as_ref().and_then(|c| c.take_changes());
@@ -318,6 +351,7 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
                 &mut clip_changes,
                 &mut files_out,
                 capture.as_ref(),
+                audio_ok,
                 &control,
             ) => Some(r),
             _ = paused.wait_for(|p| *p) => None,
@@ -412,6 +446,7 @@ async fn connect_once(
     clip_changes: &mut Option<mpsc::UnboundedReceiver<()>>,
     files_out: &mut mpsc::UnboundedReceiver<Msg>,
     capture: Option<&Arc<super::screen::Capture>>,
+    audio_ok: bool,
     control: &Control,
 ) -> Result<()> {
     let peers = Peers::load()?;
@@ -531,6 +566,18 @@ async fn connect_once(
         .await?;
     }
     let mut stream_task: Option<tokio::task::JoinHandle<()>> = None;
+    // O som e o microfone: só com servidor que entende.
+    let audio_task = (audio_ok && features >= proto::AUDIO_SINCE).then(|| {
+        let link = link.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(err) = run_audio(&link).await {
+                    warn!("som e microfone: {err:#}");
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        })
+    });
     control.status.send_replace(Status::Connected {
         peer: server_name.clone(),
     });
@@ -700,6 +747,9 @@ async fn connect_once(
     if let Some(t) = stream_task.take() {
         t.abort();
     }
+    if let Some(t) = audio_task {
+        t.abort();
+    }
     control.latency.clear();
     control.net.cancel_test();
     crate::files::set_peer(1, None);
@@ -743,6 +793,24 @@ impl DataLink {
         Ok(tls)
     }
 
+    /// A conexão de áudio (o som vai, o microfone vem).
+    async fn open_audio(&self) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr))
+            .await
+            .context("o servidor não respondeu")??;
+        tcp.set_nodelay(true)?;
+        let connector = tokio_rustls::TlsConnector::from(self.config.clone());
+        let mut tls = timeout(CONNECT_TIMEOUT, connector.connect(tls::server_name(), tcp))
+            .await
+            .context("TLS demorou demais")??;
+        anyhow::ensure!(
+            tls::peer_fingerprint(tls.get_ref().1)? == self.fingerprint,
+            "o certificado do servidor mudou"
+        );
+        proto::write_msg(&mut tls, &Msg::AudioOpen).await?;
+        Ok(tls)
+    }
+
     /// A conexão da tela (só quadros, deste lado para o servidor).
     async fn open_stream(&self) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr))
@@ -759,6 +827,55 @@ impl DataLink {
         );
         proto::write_msg(&mut tls, &Msg::StreamOpen).await?;
         Ok(tls)
+    }
+}
+
+/// O som e o microfone com o servidor, até a conexão cair (ou a task ser abortada: aí os
+/// dispositivos "Crab" saem e os padrões de antes voltam).
+async fn run_audio(link: &DataLink) -> Result<()> {
+    use crate::audio::client;
+    let _devices = if client::test_mode() {
+        None
+    } else {
+        Some(tokio::task::spawn_blocking(client::Devices::create).await??)
+    };
+    let mut received = 0usize;
+    let conn = link.open_audio().await?;
+    let (mut rd, mut wr) = tokio::io::split(conn);
+    let (_cap, mut chunks) = client::capture()?;
+    let (_play, mut mic) = client::playback()?;
+    let reader = async {
+        loop {
+            match timeout(Duration::from_secs(30), proto::read_msg(&mut rd)).await {
+                Ok(Ok(Some(Msg::Audio { data }))) => {
+                    received += 1;
+                    if received == 1 || received.is_multiple_of(250) {
+                        // 250 pedaços = 5 s de microfone.
+                        info!(pedaços = received, "microfone do servidor chegando");
+                    }
+                    client::write_mic(&mut mic, &data).await?
+                }
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => return Ok(()),
+                Ok(Err(err)) => return Err(err),
+                Err(_) => bail!("o servidor parou de mandar o microfone"),
+            }
+        }
+    };
+    let writer = async {
+        while let Some(data) = chunks.recv().await {
+            timeout(
+                Duration::from_secs(5),
+                proto::write_msg(&mut wr, &Msg::Audio { data }),
+            )
+            .await
+            .context("o servidor parou de receber o som")??;
+        }
+        bail!("a captura do som parou")
+    };
+    tokio::select! {
+        r = reader => r,
+        r = writer => r,
     }
 }
 

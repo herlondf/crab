@@ -69,6 +69,9 @@ pub struct ClientConfig {
     pub server: String,
     /// Mostrar a tela deste computador no servidor (miniatura e tela cheia).
     pub share_screen: bool,
+    /// Usar o som e o microfone do servidor (o som daqui toca nele; o microfone dele aparece
+    /// aqui como "Crab").
+    pub share_audio: bool,
 }
 
 impl Default for ClientConfig {
@@ -77,6 +80,7 @@ impl Default for ClientConfig {
             name: None,
             server: "auto".into(),
             share_screen: false,
+            share_audio: false,
         }
     }
 }
