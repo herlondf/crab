@@ -172,7 +172,7 @@ chamada no Linux com o microfone USB e o fone Bluetooth do Windows):
    microfone "Crab".
 
 O áudio vai sem compressão (PCM 48 kHz; cerca de 1,5 Mbit/s nos dois sentidos), por uma conexão
-própria. Quem toca guarda 60 ms antes de começar, para os picos do Wi-Fi não virarem cortes.
+própria. Quem toca guarda uns 40 ms (o mínimo para os picos do Wi-Fi não virarem cortes) e se reajusta sozinho se acumular mais. Fone Bluetooth tem o atraso próprio dele (150 a 250 ms), que vale também para o som do servidor.
 Precisa do `pactl` (pulseaudio-utils) e do GStreamer no Linux; o script de instalação cuida
 disso. Por enquanto o servidor precisa ser Windows.
 

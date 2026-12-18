@@ -18,33 +18,38 @@ use std::collections::VecDeque;
 
 /// Taxa de amostragem no fio.
 pub const RATE: u32 = 48_000;
-/// Pedaço de 20 ms: 960 quadros.
-pub const CHUNK_FRAMES: usize = (RATE / 50) as usize;
+/// Pedaço de 10 ms: 480 quadros (pedaço menor = menos espera antes de mandar).
+pub const CHUNK_FRAMES: usize = (RATE / 100) as usize;
 /// Canais do som (cliente → servidor) e do microfone (servidor → cliente).
 pub const SOUND_CHANNELS: usize = 2;
 pub const MIC_CHANNELS: usize = 1;
 
-/// Buffer de quem toca: só começa com [`Jitter::START`] guardado (e recomeça assim depois de
-/// esvaziar); se acumular demais (a rede entregou tudo de uma vez), joga o excesso fora para o
-/// atraso não crescer.
+/// Buffer de quem toca: só começa com [`Jitter::START_MS`] guardado (e recomeça assim depois de
+/// esvaziar). O atraso não cresce: acima de [`Jitter::TARGET_MS`] ele toca 1% mais rápido
+/// (junta dois quadros em um a cada cem, inaudível) até voltar ao alvo; acima de
+/// [`Jitter::MAX_MS`] (uma rajada da rede) joga o excesso fora de uma vez.
 pub struct Jitter {
     channels: usize,
     samples: VecDeque<i16>,
     playing: bool,
+    played: u64,
 }
 
 impl Jitter {
     /// Guardado antes de começar a tocar.
-    pub const START_MS: usize = 60;
+    pub const START_MS: usize = 30;
+    /// O atraso que ele tenta manter.
+    pub const TARGET_MS: usize = 40;
     /// Acima disso, descarta até voltar a [`Self::KEEP_MS`].
-    pub const MAX_MS: usize = 250;
-    pub const KEEP_MS: usize = 100;
+    pub const MAX_MS: usize = 120;
+    pub const KEEP_MS: usize = 40;
 
     pub fn new(channels: usize) -> Self {
         Self {
             channels,
             samples: VecDeque::new(),
             playing: false,
+            played: 0,
         }
     }
 
@@ -80,10 +85,26 @@ impl Jitter {
             self.playing = false; // esvaziou: espera encher de novo
             return false;
         }
+        self.played += 1;
+        // Acima do alvo: a cada cem quadros, dois viram um (a média), e o atraso vai caindo.
+        let catch_up = self.played.is_multiple_of(100)
+            && self.samples.len() >= self.ms(Self::TARGET_MS) + 2 * self.channels;
         for o in out.iter_mut().take(self.channels) {
             *o = self.samples.pop_front().unwrap_or(0);
         }
+        if catch_up {
+            for o in out.iter_mut().take(self.channels) {
+                let next = self.samples.pop_front().unwrap_or(*o);
+                *o = ((*o as i32 + next as i32) / 2) as i16;
+            }
+        }
         true
+    }
+
+    /// Atraso guardado agora, em ms.
+    #[cfg(test)]
+    fn level_ms(&self) -> usize {
+        self.samples.len() / self.channels / (RATE as usize / 1000)
     }
 }
 
@@ -576,8 +597,8 @@ pub mod client {
             vec![
                 "pulsesrc".into(),
                 format!("device={SINK}.monitor"),
-                "latency-time=20000".into(),
-                "buffer-time=100000".into(),
+                "latency-time=10000".into(),
+                "buffer-time=30000".into(),
             ]
         };
         let mut child = tokio::process::Command::new("gst-launch-1.0")
@@ -623,8 +644,8 @@ pub mod client {
             vec![
                 "pulsesink".into(),
                 format!("device={MIC_SINK}"),
-                "latency-time=20000".into(),
-                "buffer-time=80000".into(),
+                "latency-time=10000".into(),
+                "buffer-time=40000".into(),
                 "sync=false".into(),
             ]
         };
@@ -678,14 +699,31 @@ mod tests {
     fn jitter_espera_encher_e_descarta_excesso() {
         let mut j = Jitter::new(2);
         let mut f = [0i16; 2];
-        j.push(&pcm(CHUNK_FRAMES, 2, 100)); // 20 ms: ainda não toca
+        j.push(&pcm(CHUNK_FRAMES * 2, 2, 100)); // 20 ms: ainda não toca
         assert!(!j.frame(&mut f));
-        j.push(&pcm(CHUNK_FRAMES * 2, 2, 100)); // 60 ms: toca
+        j.push(&pcm(CHUNK_FRAMES, 2, 100)); // 30 ms: toca
         assert!(j.frame(&mut f));
         assert_eq!(f, [100, 100]);
-        // Rajada de 400 ms: fica em 100 ms.
-        j.push(&pcm(CHUNK_FRAMES * 20, 2, 7));
+        // Rajada de 400 ms: fica em 40 ms.
+        j.push(&pcm(CHUNK_FRAMES * 40, 2, 7));
         assert_eq!(j.samples.len(), RATE as usize / 1000 * Jitter::KEEP_MS * 2);
+    }
+
+    #[test]
+    fn jitter_acima_do_alvo_desce_sozinho() {
+        let mut j = Jitter::new(2);
+        let mut f = [0i16; 2];
+        // 100 ms guardados (abaixo do corte de 120 ms), chegando no mesmo ritmo que toca.
+        j.push(&pcm(CHUNK_FRAMES * 10, 2, 1));
+        for _ in 0..1000 {
+            // 1 s: chegam 10 ms e tocam 10 ms (480 quadros) por volta.
+            j.push(&pcm(CHUNK_FRAMES, 2, 1));
+            for _ in 0..CHUNK_FRAMES {
+                j.frame(&mut f);
+            }
+        }
+        // Depois de 10 s tocando, o atraso caiu para perto do alvo (40 ms).
+        assert!(j.level_ms() <= Jitter::TARGET_MS + 2, "{} ms", j.level_ms());
     }
 
     #[test]
