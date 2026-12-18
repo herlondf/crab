@@ -8,7 +8,7 @@ fn main() {
     res.set_icon("assets/crab.ico")
         .set(
             "FileDescription",
-            "Crab: um teclado e um mouse para dois computadores",
+            "Crab: um teclado e um mouse para vários computadores",
         )
         .set("ProductName", "Crab");
     // Sem o compilador de recursos (ex.: compilação cruzada com zig), o exe sai sem ícone.

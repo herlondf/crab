@@ -1,8 +1,8 @@
 [package]
 name = "crab"
-version = "0.12.3"
+version = "0.12.4"
 edition = "2024"
-description = "Um teclado e um mouse para dois computadores, pela rede"
+description = "Um teclado e um mouse para vários computadores, pela rede"
 
 [profile.release]
 lto = true

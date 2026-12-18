@@ -234,7 +234,7 @@ mod imp {
              $s.TargetPath = \"$env:WINDIR\\System32\\conhost.exe\"; \
              $s.Arguments = '--headless \"{exe}\" open'; \
              $s.IconLocation = '{ico},0'; \
-             $s.Description = 'Use o teclado e o mouse deste Windows no Fedora'; \
+             $s.Description = 'Um teclado e um mouse para vários computadores'; \
              $s.Save()"
         );
         let ok = Command::new("powershell")

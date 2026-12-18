@@ -1306,9 +1306,7 @@ pub async fn destination(names: &[String], total: u64, peer: &str) -> Option<Pat
 /// "Enviar arquivos…": o seletor de arquivos deste computador.
 pub async fn pick_and_send() {
     if !peer_supports() {
-        warn!(
-            "para enviar arquivos, conecte os dois computadores (com o Crab atualizado nos dois)"
-        );
+        warn!("para enviar arquivos, conecte outro computador (com o Crab atualizado nele)");
         return;
     }
     match dialog::pick_files("Enviar arquivos pelo Crab").await {

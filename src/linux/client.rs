@@ -475,7 +475,7 @@ async fn connect_once(
         });
         notify(
             "Crab: pareamento",
-            &format!("Código {code}. Confirme no Windows se aparecer o mesmo código."),
+            &format!("Código {code}. Confirme no servidor se aparecer o mesmo código."),
         );
         reply = timeout(PAIRING_TIMEOUT, proto::read_msg(&mut rd))
             .await

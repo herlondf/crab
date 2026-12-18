@@ -6,7 +6,7 @@
 ; Para todos os usuários: configuração, certificado e pareamentos ficam em %ProgramData%\Crab
 ; (os mesmos em qualquer conta) e a tarefa de início sobe o Crab em toda conta que entrar.
 ; Deixa o Crab pronto: atalho no menu Iniciar, início com o Windows, regra no firewall (o único
-; passo que pede administrador) e, no fim, abre o Crab para parear com o Fedora.
+; passo que pede administrador) e, no fim, abre o Crab.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -28,7 +28,7 @@ AppPublisher=Herlon D. Filgueira
 AppPublisherURL=https://github.com/herlondf/crab
 AppSupportURL=https://github.com/herlondf/crab/issues
 AppUpdatesURL=https://github.com/herlondf/crab/releases
-AppComments=Um teclado e um mouse para dois computadores, pela rede
+AppComments=Um teclado e um mouse para vários computadores, pela rede
 DefaultDirName={autopf}\Crab
 DefaultGroupName=Crab
 DisableProgramGroupPage=yes
@@ -58,7 +58,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "autostart"; Description: "Iniciar o Crab com o Windows"; GroupDescription: "Configuração:"
-Name: "system"; Description: "Preparar o Windows para o Crab: firewall e privilégios de administrador (recomendado; pede permissão uma vez). Sem isso o Fedora não conecta e programas abertos como administrador, como o Delphi, ficam sem teclado e mouse compartilhados"; GroupDescription: "Configuração:"
+Name: "system"; Description: "Preparar o Windows para o Crab: firewall e privilégios de administrador (recomendado; pede permissão uma vez). Sem isso os outros computadores não conectam e programas abertos como administrador, como o Delphi, ficam sem teclado e mouse compartilhados"; GroupDescription: "Configuração:"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "addtopath"; Description: "Pôr o comando crab no PATH"; GroupDescription: "Linha de comando:"; Flags: unchecked
 
@@ -73,7 +73,7 @@ Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 ; Pelo conhost --headless: abre a janela do Crab sem piscar um console.
-Name: "{autoprograms}\Crab"; Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open"; WorkingDir: "{app}"; IconFilename: "{app}\crab.ico"; Comment: "Use o teclado e o mouse deste Windows no Fedora"
+Name: "{autoprograms}\Crab"; Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open"; WorkingDir: "{app}"; IconFilename: "{app}\crab.ico"; Comment: "Um teclado e um mouse para vários computadores"
 Name: "{autodesktop}\Crab"; Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open"; WorkingDir: "{app}"; IconFilename: "{app}\crab.ico"; Tasks: desktopicon
 
 [Registry]
@@ -98,7 +98,7 @@ Filename: "{app}\crab.exe"; \
   Verb: "runas"; Flags: shellexec runhidden waituntilterminated; Tasks: system; \
   Check: NeedsSystemSetup; StatusMsg: "Preparando o Windows para o Crab..."
 Filename: "{sys}\conhost.exe"; Parameters: "--headless ""{app}\crab.exe"" open"; \
-  Description: "Abrir o Crab agora (para parear com o Fedora)"; Flags: nowait postinstall skipifsilent
+  Description: "Iniciar o Crab agora"; Flags: nowait postinstall skipifsilent
 ; Instalação silenciosa (atualização pelo Crab): sobe o servidor de novo (pela tarefa elevada,
 ; se houver) e, com /RELAUNCH=1, abre a janela.
 Filename: "{app}\crab.exe"; Parameters: "start"; Flags: nowait runhidden; Check: WizardSilent and not Relaunch

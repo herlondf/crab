@@ -32,7 +32,7 @@ mod probe;
 
 use config::{Config, Side};
 
-/// Um teclado e um mouse para dois computadores, pela rede.
+/// Um teclado e um mouse para vários computadores, pela rede.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
