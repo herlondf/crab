@@ -196,6 +196,7 @@ mod tests {
                 elevated: None,
                 update_available: None,
                 update_status: None,
+                update_note: None,
             }
         }
 

@@ -192,6 +192,7 @@ impl crate::service::Backend for Control {
             elevated: None,
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
+            update_note: crate::update::state().note,
         }
     }
 
@@ -213,6 +214,7 @@ impl crate::service::Backend for Control {
             }
             Cmd::Quit => self.quit(),
             Cmd::Update => crate::update::start_update(),
+            Cmd::CheckUpdate => crate::update::check_now(),
             Cmd::SetSide(_)
             | Cmd::SetSwitchKey(_)
             | Cmd::AnswerPairing(_)

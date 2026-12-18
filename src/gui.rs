@@ -541,6 +541,15 @@ impl App {
                     ui.end_row();
                 });
             ui.add_space(4.0);
+            if let Some(v) = &s.screen {
+                let text = if v.frames == 0 {
+                    format!("Tela de {}: esperando o primeiro quadro…", v.name)
+                } else {
+                    format!("Tela de {}: {} quadros recebidos", v.name, v.frames)
+                };
+                let color = if v.frames == 0 { AMBER } else { GREEN };
+                ui.label(RichText::new(text).color(color));
+            }
             ui.label(
                 RichText::new(
                     "Os outros computadores acham este Windows sozinhos na rede. Se algum não achar, use o endereço acima no Crab dele.",
@@ -1011,13 +1020,32 @@ impl App {
 
     fn preferences(&mut self, ui: &mut egui::Ui, s: &State) {
         section(ui, "Preferências", |ui| {
+            ui.horizontal(|ui| {
+                let busy = s
+                    .update_note
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("Procurando"));
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Procurar atualização"))
+                    .on_hover_text("O Crab também procura sozinho ao iniciar e a cada hora")
+                    .clicked()
+                {
+                    self.send(Cmd::CheckUpdate);
+                }
+                if let Some(note) = &s.update_note {
+                    if busy {
+                        ui.spinner();
+                    }
+                    ui.label(RichText::new(note).weak());
+                }
+            });
             if let Some(share) = &s.share_screen {
                 let mut on = share.on;
                 ui.horizontal(|ui| {
                     if ui
-                        .checkbox(&mut on, "Mostrar a tela deste computador no Windows")
+                        .checkbox(&mut on, "Mostrar a tela deste computador no servidor")
                         .on_hover_text(
-                            "Útil quando este computador fica longe da vista: ao entrar nele, a tela aparece no Windows. O Crab reinicia e o sistema pede permissão para compartilhar a tela uma vez.",
+                            "Útil quando este computador fica longe da vista: ao entrar nele, a tela aparece no computador do teclado e do mouse (o servidor). O Crab reinicia e o sistema pede permissão para compartilhar a tela uma vez.",
                         )
                         .changed()
                     {

@@ -30,10 +30,42 @@ struct Model {
     last_frame: Option<Instant>,
 }
 
+/// Log próprio da janela da tela (`tela.log`, na pasta do log): ela roda sem console.
+fn log(msg: &str) {
+    use std::io::Write;
+    static FILE: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let dir = crate::config::log_dir().ok()?;
+        std::fs::File::create(dir.join("tela.log"))
+            .ok()
+            .map(Mutex::new)
+    });
+    if let Some(f) = file {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            % 86400;
+        let _ = writeln!(
+            f.lock().unwrap(),
+            "{:02}:{:02}:{:02} UTC {msg}",
+            t / 3600,
+            t / 60 % 60,
+            t % 60
+        );
+    }
+}
+
 pub fn run() -> Result<()> {
     if !single() {
+        log("outra janela da tela já está aberta; esta sai");
         return Ok(());
     }
+    std::panic::set_hook(Box::new(|info| log(&format!("pânico: {info}"))));
+    log(&format!(
+        "janela da tela abrindo (Crab {})",
+        env!("CARGO_PKG_VERSION")
+    ));
     let model = Arc::new(Mutex::new(Model::default()));
     let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::default();
     {
@@ -111,13 +143,20 @@ fn single() -> bool {
 
 async fn channel(model: Arc<Mutex<Model>>, ctx_slot: Arc<Mutex<Option<egui::Context>>>) {
     let ctx = || ctx_slot.lock().unwrap().clone();
-    let Ok(stream) = ipc::connect().await else {
-        return;
+    let stream = match ipc::connect().await {
+        Ok(s) => s,
+        Err(err) => {
+            log(&format!("sem canal com o Crab: {err:#}"));
+            return;
+        }
     };
     let (mut rd, mut wr) = tokio::io::split(stream);
     if write_frame(&mut wr, &Cmd::WatchScreen).await.is_err() {
+        log("o Crab fechou o canal");
         return;
     }
+    log("conectada ao Crab; esperando quadros");
+    let mut decoded = 0u64;
     // Leitura numa task (`read_frame` não pode ser cancelado no meio).
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -141,14 +180,29 @@ async fn channel(model: Arc<Mutex<Model>>, ctx_slot: Arc<Mutex<Option<egui::Cont
                     }
                 }
                 Some(Event::Frame(jpeg)) => {
-                    if let Some(img) = decode(&jpeg) {
+                    let img = decode(&jpeg);
+                    decoded += 1;
+                    if decoded == 1 || img.is_none() {
+                        log(&format!(
+                            "quadro {decoded}: {} bytes, {}",
+                            jpeg.len(),
+                            match &img {
+                                Some(i) => format!("{}x{}", i.resolution()[0], i.resolution()[1]),
+                                None => "não deu para decodificar".into(),
+                            }
+                        ));
+                    }
+                    if let Some(img) = img {
                         let mut m = model.lock().unwrap();
                         m.image = Some(img);
                         m.fresh = true;
                         m.last_frame = Some(Instant::now());
                     }
                 }
-                Some(Event::Closing) | None => return,
+                Some(Event::Closing) | None => {
+                    log("o Crab fechou o canal");
+                    return;
+                }
                 Some(Event::Log(_)) => {}
             },
             _ = tick.tick() => {}
@@ -275,6 +329,7 @@ fn place(_ctx: &egui::Context, frame: &eframe::Frame, want: Option<(bool, [usize
             (wx + ww - w - 16, wy + wh - h - 16, w, h)
         }
     });
+    log(&format!("janela: {rect:?}"));
     viewer::place(hwnd, rect);
 }
 

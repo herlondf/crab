@@ -31,6 +31,8 @@ pub struct ScreenView {
     /// Nome do computador.
     pub name: String,
     pub maximized: bool,
+    /// Quadros recebidos desde que o foco entrou nele (0: ainda nenhum).
+    pub frames: u64,
 }
 
 /// Um quadro, para a janela.
@@ -47,6 +49,8 @@ struct Inner {
     active: Option<ClientId>,
     /// Clientes vistos em tela cheia.
     maximized: BTreeSet<ClientId>,
+    /// Quadros recebidos do cliente ativo.
+    frames: u64,
 }
 
 static STATE: Mutex<Option<Inner>> = Mutex::new(None);
@@ -108,6 +112,7 @@ pub fn on_focus(id: ClientId, entered: bool) -> Option<Msg> {
             return None;
         }
         s.active = Some(id);
+        s.frames = 0;
         Some(if s.maximized.contains(&id) {
             FULL
         } else {
@@ -155,7 +160,17 @@ pub fn toggle_maximize(active: ClientId) -> bool {
 
 /// Um quadro chegou do cliente `id`.
 pub fn publish(id: ClientId, jpeg: Vec<u8>) {
-    if with(|s| s.active == Some(id)) {
+    let first = with(|s| {
+        if s.active != Some(id) {
+            return None;
+        }
+        s.frames += 1;
+        Some(s.frames == 1)
+    });
+    if let Some(first) = first {
+        if first {
+            info!(bytes = jpeg.len(), "primeiro quadro da tela chegou");
+        }
         frames().send_replace(Some(FrameEvent {
             jpeg: Arc::new(jpeg),
         }));
@@ -175,6 +190,7 @@ pub fn view() -> Option<ScreenView> {
         Some(ScreenView {
             name: name.clone(),
             maximized: s.maximized.contains(&id),
+            frames: s.frames,
         })
     })
 }
@@ -202,6 +218,7 @@ fn ensure_viewer() {
     }
     match cmd.spawn() {
         Ok(child) => {
+            info!(pid = child.id(), "janela da tela aberta");
             *VIEWER.lock().unwrap() = Some(child);
         }
         Err(err) => warn!("não deu para abrir a janela da tela: {err}"),

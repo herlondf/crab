@@ -116,7 +116,7 @@ fn run(control: Arc<Control>) -> Result<()> {
     let open_item = MenuItem::with_id("open", "Abrir o Crab", true, None);
     let send_item = MenuItem::with_id("send", "Enviar arquivos…", true, None);
     // Aparece com texto quando há versão nova; sem ela fica desabilitado.
-    let update_item = MenuItem::with_id("update", "O Crab está atualizado", false, None);
+    let update_item = MenuItem::with_id("update", "Procurar atualização", true, None);
     let log = MenuItem::with_id("log", "Abrir o log", true, None);
     let folder = MenuItem::with_id("folder", "Abrir a pasta de configuração", true, None);
     let quit = MenuItem::with_id("quit", "Sair do Crab", true, None);
@@ -224,7 +224,10 @@ impl Ui {
                 (status.clone(), false)
             }
             (Some(v), _) => (format!("Atualizar para o Crab {v}"), true),
-            (None, _) => ("O Crab está atualizado".to_owned(), false),
+            (None, _) => match &st.note {
+                Some(note) if note.starts_with("Procurando") => (note.clone(), false),
+                _ => ("Procurar atualização".to_owned(), true),
+            },
         };
         if self.update.text() != text {
             self.update.set_text(&text);
@@ -276,7 +279,13 @@ impl Ui {
                 }
                 "open" => crate::gui::spawn_window(),
                 "send" => crate::files::spawn(crate::files::pick_and_send()),
-                "update" => crate::update::start_update(),
+                "update" => {
+                    if crate::update::state().available.is_some() {
+                        crate::update::start_update()
+                    } else {
+                        crate::update::check_now()
+                    }
+                }
                 "log" => open_log(),
                 "folder" => {
                     if let Ok(path) = config::config_path()

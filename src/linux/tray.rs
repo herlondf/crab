@@ -22,6 +22,7 @@ enum Action {
     Open,
     SendFiles,
     Update,
+    CheckUpdate,
     TogglePause,
     Forget,
     ToggleAutostart,
@@ -134,7 +135,15 @@ impl ksni::Tray for Tray {
                 }
                 .into(),
             ),
-            _ => {}
+            _ => items.push(
+                StandardItem {
+                    label: "Procurar atualização".into(),
+                    icon_name: "system-software-update".into(),
+                    activate: send(|| Action::CheckUpdate),
+                    ..Default::default()
+                }
+                .into(),
+            ),
         }
         items.push(
             StandardItem {
@@ -259,6 +268,7 @@ pub async fn spawn(control: Arc<Control>) {
                     Action::Open => crate::gui::spawn_window(),
                     Action::SendFiles => crate::files::spawn(crate::files::pick_and_send()),
                     Action::Update => crate::update::start_update(),
+                    Action::CheckUpdate => crate::update::check_now(),
                     Action::TogglePause => {
                         let now = !*control.paused.borrow();
                         control.paused.send_replace(now);

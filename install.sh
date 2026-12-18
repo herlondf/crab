@@ -5,7 +5,7 @@
 #
 # Baixa a última release, confere com o SHA256SUMS, roda `crab install` (copia para
 # ~/.local/bin, põe no menu de aplicativos e liga o serviço) e instala o GStreamer do PipeWire
-# (para mostrar a tela no Windows) se faltar. Só esse último passo pede senha (sudo).
+# (para mostrar a tela no servidor) se faltar. Só esse último passo pede senha (sudo).
 #
 # Opções (variáveis de ambiente):
 #   CRAB_VERSION=v0.12.0   uma versão específica (padrão: a mais nova)
@@ -69,7 +69,7 @@ if command -v gnome-shell >/dev/null 2>&1; then
     fi
 fi
 
-# GStreamer do PipeWire, para mostrar a tela deste computador no Windows.
+# GStreamer do PipeWire, para mostrar a tela deste computador no servidor.
 if [ "${CRAB_SEM_TELA:-0}" != 1 ]; then
     if command -v gst-inspect-1.0 >/dev/null 2>&1 &&
         gst-inspect-1.0 pipewiresrc >/dev/null 2>&1 &&
@@ -94,7 +94,7 @@ if [ "${CRAB_SEM_TELA:-0}" != 1 ]; then
             cmd=""
         fi
         if [ -n "$cmd" ]; then
-            info "Instalando o GStreamer do PipeWire (para mostrar a tela no Windows; pede a senha)…"
+            info "Instalando o GStreamer do PipeWire (para mostrar a tela no servidor; pede a senha)…"
             # Lido do terminal: o script pode estar vindo por um pipe (curl | sh).
             if sh -c "$cmd" </dev/tty; then
                 :
@@ -102,7 +102,7 @@ if [ "${CRAB_SEM_TELA:-0}" != 1 ]; then
                 aviso "não deu para instalar o GStreamer. Sem ele, só a tela não vai para o Windows. Rode depois: $cmd"
             fi
         else
-            aviso "instale o GStreamer com o plugin do PipeWire (pipewiresrc) para mostrar a tela no Windows"
+            aviso "instale o GStreamer com o plugin do PipeWire (pipewiresrc) para mostrar a tela no servidor"
         fi
     fi
 fi
@@ -111,7 +111,7 @@ echo
 info "Pronto. Abra o Crab pelo menu de aplicativos (busque por \"crab\")."
 echo "   Na primeira vez o sistema pede permissão para controlar o teclado e o mouse: aceite."
 echo "   O Windows mostra um código de 6 dígitos para confirmar o pareamento."
-echo "   Para ver a tela deste computador no Windows: Preferências → Mostrar a tela deste computador."
+echo "   Para ver a tela deste computador no servidor: Preferências → Mostrar a tela deste computador no servidor."
 if command -v gnome-shell >/dev/null 2>&1; then
     echo "   GNOME: para o ícone na bandeja, ative a extensão AppIndicator (gnome-shell-extension-appindicator)."
 fi
