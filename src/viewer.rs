@@ -213,16 +213,18 @@ async fn channel(model: Arc<Mutex<Model>>, ctx_slot: Arc<Mutex<Option<egui::Cont
     }
 }
 
-fn decode(jpeg: &[u8]) -> Option<egui::ColorImage> {
+pub fn decode(jpeg: &[u8]) -> Option<egui::ColorImage> {
     use zune_jpeg::{
         JpegDecoder,
         zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
     };
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    // Sai em RGB (o decodificador não converte JPEG em RGB puro para RGBA); o alfa é posto
+    // aqui.
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut d = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
     let pixels = d.decode().ok()?;
     let (w, h) = d.output_dimensions()?;
-    (pixels.len() == w * h * 4).then(|| egui::ColorImage::from_rgba_unmultiplied([w, h], &pixels))
+    (pixels.len() == w * h * 3).then(|| egui::ColorImage::from_rgb([w, h], &pixels))
 }
 
 struct Viewer {
@@ -348,5 +350,18 @@ fn place(ctx: &egui::Context, _frame: &eframe::Frame, want: Option<(bool, [usize
                 )));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Decodifica um quadro capturado (`CRAB_QUADRO=arquivo.jpg`). Manual.
+    #[test]
+    #[ignore]
+    fn decodifica_quadro_capturado() {
+        let path = std::env::var("CRAB_QUADRO").expect("CRAB_QUADRO");
+        let jpeg = std::fs::read(path).unwrap();
+        let img = super::decode(&jpeg).expect("não decodificou");
+        println!("ok: {:?}", img.resolution());
     }
 }

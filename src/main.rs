@@ -68,6 +68,9 @@ enum Command {
         /// Arquivo do quadro.
         #[arg(default_value = "/tmp/crab-tela.jpg")]
         saida: std::path::PathBuf,
+        /// Tela cheia (padrão: miniatura).
+        #[arg(long)]
+        cheia: bool,
     },
     /// Mostra a placa de rede escolhida, o certificado e os pares.
     Info,
@@ -253,10 +256,12 @@ async fn run(command: Command) -> Result<()> {
         }
         Command::Info => info(&cfg),
         #[cfg(target_os = "linux")]
-        Command::TelaTeste { saida } => {
+        Command::TelaTeste { saida, cheia } => {
             let portal = linux::portal::PortalSession::open(true).await?;
             let capture = portal.capture.context("o portal não liberou a tela")?;
-            let mut running = capture.start(screen::THUMB).await?;
+            let mut running = capture
+                .start(if cheia { screen::FULL } else { screen::THUMB })
+                .await?;
             println!("esperando um quadro (10 s)…");
             tokio::time::timeout(std::time::Duration::from_secs(10), running.frames.changed())
                 .await
