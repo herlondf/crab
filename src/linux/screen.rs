@@ -165,7 +165,9 @@ impl Capture {
             "!",
             "videoscale",
             "!",
-            &format!("video/x-raw,width={w},height={h}"),
+            // I420 (YCbCr 4:2:0): o JPEG comum, que qualquer decodificador lê e bem menor. Sem
+            // isso o jpegenc recebia RGB e gerava JPEG em RGB puro (o servidor não lia).
+            &format!("video/x-raw,format=I420,width={w},height={h}"),
             "!",
             "jpegenc",
             &format!("quality={q}"),
