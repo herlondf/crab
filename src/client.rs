@@ -17,10 +17,12 @@ use tokio::{
 };
 use tracing::{debug, info, warn};
 
-use super::{
+#[cfg(target_os = "linux")]
+use crate::linux::portal::PortalSession;
+use crate::plat::{
+    self,
     clipboard::TextClipboard,
     inject::{Injector, Input},
-    portal::PortalSession,
 };
 use crate::{
     brand::Status,
@@ -146,8 +148,9 @@ impl Control {
     /// Sai do Crab. Como serviço, para o serviço (senão o systemd o reiniciaria).
     pub fn quit(&self) -> ! {
         info!("saindo");
+        #[cfg(target_os = "linux")]
         crate::audio::client::cleanup_stale();
-        if std::env::var_os("INVOCATION_ID").is_some() {
+        if cfg!(target_os = "linux") && std::env::var_os("INVOCATION_ID").is_some() {
             let _ = std::process::Command::new("systemctl")
                 .args(["--user", "stop", "crab.service"])
                 .spawn();
@@ -187,7 +190,7 @@ impl crate::service::Backend for Control {
                 })
                 .collect(),
             paused: *self.paused.borrow(),
-            autostart: crate::autostart::is_enabled(),
+            autostart: autostart_state(),
             latency_ms: if connected { self.latency.ms() } else { None },
             net: Some(crate::ipc::NetView::now(&self.net)),
             files: Some(crate::files::ipc_view()),
@@ -249,6 +252,7 @@ impl crate::service::Backend for Control {
                 if std::env::var_os("INVOCATION_ID").is_some() {
                     std::thread::spawn(|| {
                         std::thread::sleep(Duration::from_millis(500));
+                        #[cfg(target_os = "linux")]
                         crate::audio::client::cleanup_stale();
                         std::process::exit(0);
                     });
@@ -278,43 +282,20 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
     let identity = Identity::load_or_create(&config::data_dir()?)?;
     let name = control.name.clone();
 
-    let want_screen = control.share_screen || super::screen::test_requested();
-    let gst = want_screen && super::screen::gstreamer_ok();
+    let want_screen = control.share_screen || plat::screen::test_requested();
+    let gst = want_screen && plat::screen::gstreamer_ok();
     let (injector, clipboard, capture) = if dry_run {
         warn!("dry-run: nada é injetado nem vai para o clipboard; só o log");
-        let capture = (gst && super::screen::test_requested())
-            .then(|| Arc::new(super::screen::Capture::test()));
+        let capture = (gst && plat::screen::test_requested())
+            .then(|| Arc::new(plat::screen::Capture::test()));
         (Injector::dry_run(), None, capture)
     } else {
-        let mut portal = PortalSession::open(gst && !super::screen::test_requested()).await?;
-        let capture = if super::screen::test_requested() && gst {
-            Some(Arc::new(super::screen::Capture::test()))
-        } else {
-            portal.capture.take().map(Arc::new)
-        };
-        let mut injector = Injector::start(portal.connect_eis().await?).await?;
-        timeout(Duration::from_secs(5), injector.wait_ready())
-            .await
-            .context("nenhum teclado do EIS ficou pronto")??;
-        let clipboard = if portal.clipboard_enabled {
-            Some(Arc::new(
-                TextClipboard::start(portal.clipboard, portal.session.clone()).await?,
-            ))
-        } else {
-            warn!("o portal não liberou o clipboard; só teclado e mouse");
-            None
-        };
-        (injector, clipboard, capture)
+        open_platform(gst).await?
     };
     control
         .screen_ready
         .store(capture.is_some(), std::sync::atomic::Ordering::Relaxed);
-    // O som: dispositivos que sobraram de uma saída sem limpeza saem sempre.
-    crate::audio::client::cleanup_stale();
-    let audio_ok = (control.share_audio || crate::audio::client::test_mode())
-        && tokio::task::spawn_blocking(crate::audio::client::tools_ok)
-            .await
-            .unwrap_or(false);
+    let audio_ok = audio_ready(control.share_audio).await;
     control
         .audio_ready
         .store(audio_ok, std::sync::atomic::Ordering::Relaxed);
@@ -407,6 +388,63 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
     }
 }
 
+type Opened = (
+    Injector,
+    Option<Arc<TextClipboard>>,
+    Option<Arc<plat::screen::Capture>>,
+);
+
+/// Linux: a sessão do portal (teclado, mouse, clipboard e, se pedida, a tela).
+#[cfg(target_os = "linux")]
+async fn open_platform(gst: bool) -> Result<Opened> {
+    let mut portal = PortalSession::open(gst && !plat::screen::test_requested()).await?;
+    let capture = if plat::screen::test_requested() && gst {
+        Some(Arc::new(plat::screen::Capture::test()))
+    } else {
+        portal.capture.take().map(Arc::new)
+    };
+    let mut injector = Injector::start(portal.connect_eis().await?).await?;
+    timeout(Duration::from_secs(5), injector.wait_ready())
+        .await
+        .context("nenhum teclado do EIS ficou pronto")??;
+    let clipboard = if portal.clipboard_enabled {
+        Some(Arc::new(
+            TextClipboard::start(portal.clipboard, portal.session.clone()).await?,
+        ))
+    } else {
+        warn!("o portal não liberou o clipboard; só teclado e mouse");
+        None
+    };
+    Ok((injector, clipboard, capture))
+}
+
+/// Windows: `SendInput` e o clipboard do sistema (a tela ainda não).
+#[cfg(windows)]
+async fn open_platform(_gst: bool) -> Result<Opened> {
+    let injector = Injector::start_windows()?;
+    let clipboard = Some(Arc::new(TextClipboard::start_windows()?));
+    Ok((injector, clipboard, None))
+}
+
+/// O som e o microfone do servidor estão prontos aqui?
+#[cfg(target_os = "linux")]
+async fn audio_ready(share_audio: bool) -> bool {
+    // Dispositivos que sobraram de uma saída sem limpeza saem sempre.
+    crate::audio::client::cleanup_stale();
+    (share_audio || crate::audio::client::test_mode())
+        && tokio::task::spawn_blocking(crate::audio::client::tools_ok)
+            .await
+            .unwrap_or(false)
+}
+
+#[cfg(windows)]
+async fn audio_ready(share_audio: bool) -> bool {
+    if share_audio {
+        warn!("o som e o microfone do servidor ainda não existem no cliente Windows");
+    }
+    false
+}
+
 /// O endereço do servidor e um nome para mostrar.
 async fn find_server(server: &str, pinned: Option<&Peer>) -> Result<(SocketAddr, String)> {
     if server != "auto" {
@@ -445,7 +483,7 @@ async fn connect_once(
     clipboard: Option<&TextClipboard>,
     clip_changes: &mut Option<mpsc::UnboundedReceiver<()>>,
     files_out: &mut mpsc::UnboundedReceiver<Msg>,
-    capture: Option<&Arc<super::screen::Capture>>,
+    capture: Option<&Arc<plat::screen::Capture>>,
     audio_ok: bool,
     control: &Control,
 ) -> Result<()> {
@@ -794,6 +832,7 @@ impl DataLink {
     }
 
     /// A conexão de áudio (o som vai, o microfone vem).
+    #[cfg_attr(windows, allow(dead_code))] // o áudio do cliente ainda é só Linux
     async fn open_audio(&self) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
         let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(self.addr))
             .await
@@ -832,6 +871,12 @@ impl DataLink {
 
 /// O som e o microfone com o servidor, até a conexão cair (ou a task ser abortada: aí os
 /// dispositivos "Crab" saem e os padrões de antes voltam).
+#[cfg(windows)]
+async fn run_audio(_link: &DataLink) -> Result<()> {
+    std::future::pending().await
+}
+
+#[cfg(target_os = "linux")]
 async fn run_audio(link: &DataLink) -> Result<()> {
     use crate::audio::client;
     let _devices = if client::test_mode() {
@@ -881,7 +926,7 @@ async fn run_audio(link: &DataLink) -> Result<()> {
 
 /// Manda a tela ao servidor até ele pedir para parar (a task é abortada).
 async fn send_screen(
-    capture: Arc<super::screen::Capture>,
+    capture: Arc<plat::screen::Capture>,
     link: DataLink,
     quality: u8,
 ) -> Result<()> {
@@ -938,8 +983,14 @@ fn apply(injector: &Injector, msg: Msg) -> Result<()> {
 
 /// Notificação na área de trabalho. Como serviço, o cliente não tem terminal para mostrar o
 /// código de pareamento.
+#[cfg(windows)]
 pub fn notify(title: &str, body: &str) {
-    let icon = super::tray::icon_path().unwrap_or_else(|| "input-keyboard".into());
+    info!("{title}: {body}");
+}
+
+#[cfg(target_os = "linux")]
+pub fn notify(title: &str, body: &str) {
+    let icon = crate::linux::tray::icon_path().unwrap_or_else(|| "input-keyboard".into());
     let spawned = std::process::Command::new("notify-send")
         .args(["--app-name=Crab", "--expire-time=120000"])
         .arg(format!("--icon={icon}"))
@@ -952,4 +1003,15 @@ pub fn notify(title: &str, body: &str) {
         // Não deixa processo zumbi.
         std::thread::spawn(move || child.wait());
     }
+}
+
+/// O início automático, como a janela mostra (`None`: não instalado).
+#[cfg(target_os = "linux")]
+fn autostart_state() -> Option<bool> {
+    crate::autostart::is_enabled()
+}
+
+#[cfg(windows)]
+fn autostart_state() -> Option<bool> {
+    Some(crate::autostart::is_enabled())
 }

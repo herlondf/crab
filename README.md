@@ -129,6 +129,35 @@ O caranguejo mostra o estado: vermelho conectado, cinza procurando ou esperando,
 pareando. O menu tem "Abrir o Crab" e os atalhos mais usados (pausar, lado do cliente, tecla de
 troca, esquecer, log, sair). No GNOME a bandeja precisa da extensão AppIndicator.
 
+### Um computador só para o teclado e o mouse (servidor Linux sem tela)
+
+Um computador Linux dedicado (até um notebook velho, sem ambiente gráfico) pode ser o servidor:
+o teclado, o mouse (e, numa versão futura, o som e o microfone) ficam ligados **nele**, e todos
+os outros computadores, Windows inclusive, viram clientes. Assim nenhum travamento de um
+computador de trabalho chega aos outros.
+
+No computador dedicado (Debian, por exemplo, com o usuário no grupo `input`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/herlondf/crab/main/install.sh | sh
+crab install --servidor               # serviço que sobe com o computador
+sudo loginctl enable-linger $USER     # sem precisar de login
+```
+
+Notebook com a tampa fechada: `HandleLidSwitch=ignore` no `/etc/systemd/logind.conf.d/`.
+
+- Enquanto houver cliente conectado, o teclado e o mouse dele **vão só para os clientes** (o
+  próprio computador não recebe). Sem cliente, voltam para ele.
+- Os clientes ficam **lado a lado**, na ordem em que conectaram: o cursor passa pela borda; a
+  tecla de troca (`ScrollLock`) percorre todos.
+- **Parear** sem tela: `crab parear` (pelo SSH) mostra o código do pedido e aceita.
+- O texto copiado num cliente vai para os outros.
+
+**Windows como cliente**: `crab papel cliente` (pede o UAC uma vez: o cliente roda como
+administrador, senão programas abertos como administrador, como o Delphi, não recebem o
+teclado). `crab papel servidor` volta. O cliente Windows recebe teclado, mouse, clipboard e
+arquivos; a tela e o som do cliente Windows ainda não.
+
 ## Uso
 
 | Ação | Como |
@@ -205,6 +234,9 @@ Arrastando algo (botão do mouse apertado), o cursor não troca de máquina.
 | `crab open` | Liga o Crab se estiver parado e abre a janela (é o que os atalhos fazem) |
 | `crab enviar <arquivos ou pastas>` | Manda ao outro computador (ele pergunta onde salvar) e mostra o andamento |
 | `crab rede` | A placa de rede e a latência; `--testar` roda o teste de 30 s, `--otimizar` aplica a otimização |
+| `crab papel cliente` / `servidor` | Muda o papel deste computador e refaz o início automático (Windows: um UAC) |
+| `crab parear` | Mostra o pedido de pareamento e aceita (para o servidor sem tela; `--sim` aceita direto) |
+| `crab install --servidor` | Linux: instala como servidor sem tela |
 | `crab info` | Placas de rede e a escolhida, certificado, pareamentos, caminho da configuração |
 | `crab unpair` | Esquece os pareamentos desta máquina |
 | `crab install` / `uninstall` | Liga ou desliga o início automático |

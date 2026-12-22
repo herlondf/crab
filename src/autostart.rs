@@ -44,7 +44,7 @@ mod imp {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
-    pub fn install() -> Result<()> {
+    pub fn install(_server: bool) -> Result<()> {
         let dest = dirs::data_local_dir()
             .context("pasta LOCALAPPDATA desconhecida")?
             .join("Programs")
@@ -148,8 +148,9 @@ mod imp {
     fn run_command(exe: &std::path::Path) -> String {
         // conhost --headless roda o programa de console sem abrir janela nenhuma.
         format!(
-            "conhost.exe --headless \"{}\" server --background",
-            exe.display()
+            "conhost.exe --headless \"{}\" {}",
+            exe.display(),
+            crate::config::Papel::current().background_args()
         )
     }
 
@@ -207,7 +208,7 @@ mod imp {
         }
         if let Ok(exe) = std::env::current_exe() {
             let _ = Command::new(exe)
-                .args(["server", "--background"])
+                .args(crate::config::Papel::current().background_args().split(' '))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -313,6 +314,28 @@ WantedBy=graphical-session.target
         )
     }
 
+    /// Serviço do servidor sem tela: sobe com o computador (com `loginctl enable-linger`), sem
+    /// sessão gráfica.
+    pub fn server_unit(exe: &Path) -> String {
+        format!(
+            "[Unit]
+Description=Crab: servidor (teclado e mouse deste computador nos outros)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart={exe} server
+Restart=always
+RestartSec=3
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target
+",
+            exe = exe.display()
+        )
+    }
+
     /// Entrada do menu de aplicativos: abre (ou mostra que já está aberto) o Crab.
     pub fn desktop_entry(exe: &Path) -> String {
         format!(
@@ -395,21 +418,36 @@ StartupNotify=false
         }
     }
 
-    pub fn install() -> Result<()> {
+    pub fn install(server: bool) -> Result<()> {
         let dest = dirs::home_dir()
             .context("HOME desconhecida")?
             .join(".local/bin/crab");
         let exe = super::copy_self(&dest)?;
-        if let Err(err) = install_menu_entry(&exe) {
+        if !server && let Err(err) = install_menu_entry(&exe) {
             println!("Sem atalho no menu de aplicativos: {err:#}");
         }
         let path = unit_path()?;
         std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(&path, unit(&exe)).with_context(|| format!("{}", path.display()))?;
+        let text = if server {
+            server_unit(&exe)
+        } else {
+            unit(&exe)
+        };
+        std::fs::write(&path, text).with_context(|| format!("{}", path.display()))?;
         systemctl(&["daemon-reload"])?;
+        // Trocar de papel: o serviço novo sobe com o papel novo.
+        let _ = systemctl(&["stop", "crab.service"]);
         systemctl(&["enable", "--now", "crab.service"])?;
         println!("Serviço instalado e ligado: {}", path.display());
         println!("Log: journalctl --user -u crab -f");
+        if server {
+            println!(
+                "Servidor: o teclado e o mouse ligados aqui vão para os outros computadores. \
+                 Para subir sem login: sudo loginctl enable-linger $USER. Para ler o teclado e o \
+                 mouse: o usuário no grupo input (sudo usermod -aG input $USER). Para parear: \
+                 crab parear."
+            );
+        }
         Ok(())
     }
 
@@ -484,7 +522,7 @@ StartupNotify=false
 mod imp {
     pub fn ensure_running() {}
 
-    pub fn install() -> anyhow::Result<()> {
+    pub fn install(_server: bool) -> anyhow::Result<()> {
         anyhow::bail!("início automático só existe no Windows e no Linux")
     }
 

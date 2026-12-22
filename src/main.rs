@@ -3,6 +3,15 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 mod audio;
+#[cfg(any(target_os = "linux", windows))]
+mod client;
+/// As peças do cliente que mudam por sistema (injeção, clipboard, tela).
+#[cfg(target_os = "linux")]
+use linux as plat;
+#[cfg(windows)]
+mod winclient;
+#[cfg(windows)]
+use winclient as plat;
 mod autostart;
 mod brand;
 mod config;
@@ -46,8 +55,8 @@ struct Cli {
 enum Command {
     /// Servidor: onde ficam o teclado e o mouse (Windows).
     Server(ServerArgs),
-    /// Cliente: recebe teclado e mouse (Fedora com Wayland).
-    #[cfg(target_os = "linux")]
+    /// Cliente: recebe o teclado e o mouse do servidor (Linux com Wayland ou Windows).
+    #[cfg(any(target_os = "linux", windows))]
     Client {
         /// Endereço do servidor (`IP` ou `IP:porta`), sem procurar por mDNS.
         #[arg(long)]
@@ -55,6 +64,9 @@ enum Command {
         /// Diagnóstico: conecta e registra no log o que chegaria, sem injetar nada.
         #[arg(long, hide = true)]
         dry_run: bool,
+        /// Roda sem janela e grava o log num arquivo (usado pelo início automático).
+        #[arg(long)]
+        background: bool,
     },
     /// Abre a janela do Crab.
     Gui,
@@ -91,7 +103,26 @@ enum Command {
     /// Esquece os pareamentos desta máquina.
     Unpair,
     /// Liga o início automático (Windows: com o login; Linux: serviço do systemd).
-    Install,
+    Install {
+        /// Linux: instala como servidor (o teclado e o mouse ligados aqui vão para os outros
+        /// computadores; sem tela). Padrão: cliente.
+        #[cfg(target_os = "linux")]
+        #[arg(long)]
+        servidor: bool,
+    },
+    /// Muda o papel deste computador: `servidor` (o teclado e o mouse ficam aqui) ou
+    /// `cliente` (recebe de um servidor). Refaz o início automático (no Windows pede o UAC).
+    Papel {
+        #[arg(value_enum)]
+        papel: config::Papel,
+    },
+    /// Mostra o pedido de pareamento em andamento e aceita (ou recusa) pelo terminal. Para o
+    /// servidor sem tela.
+    Parear {
+        /// Aceita sem perguntar.
+        #[arg(long)]
+        sim: bool,
+    },
     /// Desliga o início automático.
     Uninstall,
     /// Abre o Crab: liga o serviço se preciso e abre a janela (o que os atalhos fazem).
@@ -139,6 +170,11 @@ struct ServerArgs {
     /// Roda sem janela e grava o log num arquivo (usado pelo início automático).
     #[arg(long)]
     background: bool,
+    /// Linux: em vez do servidor de verdade (teclado e mouse deste computador), a
+    /// demonstração, que digita um texto no cliente (para testes).
+    #[cfg(not(windows))]
+    #[arg(long)]
+    demo: bool,
     /// Demonstração (fora do Windows): aceita o pareamento sem perguntar.
     #[cfg(not(windows))]
     #[arg(long)]
@@ -174,7 +210,17 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    let background = matches!(&command, Command::Server(a) if a.background);
+    #[cfg(any(target_os = "linux", windows))]
+    let client_background = matches!(
+        &command,
+        Command::Client {
+            background: true,
+            ..
+        }
+    );
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let client_background = false;
+    let background = matches!(&command, Command::Server(a) if a.background) || client_background;
     init_log(background)?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -207,7 +253,11 @@ fn init_log(background: bool) -> Result<()> {
         #[cfg(windows)]
         server::windows::detach_console();
     } else {
-        registry.with(fmt::layer()).init();
+        // Cores só no terminal (no journal do serviço viram lixo).
+        use std::io::IsTerminal;
+        registry
+            .with(fmt::layer().with_ansi(std::io::stdout().is_terminal()))
+            .init();
     }
     Ok(())
 }
@@ -242,15 +292,17 @@ async fn run(command: Command) -> Result<()> {
             }
             run_server(cfg, args).await
         }
-        #[cfg(target_os = "linux")]
-        Command::Client { server, dry_run } => {
+        #[cfg(any(target_os = "linux", windows))]
+        Command::Client {
+            server, dry_run, ..
+        } => {
             if let Some(server) = server {
                 cfg.client.server = server;
             }
             if dry_run {
-                let control = linux::client::Control::new(&cfg.client);
+                let control = client::Control::new(&cfg.client);
                 service::spawn(control.clone(), control.status.subscribe());
-                return linux::client::run(control, true).await;
+                return client::run(control, true).await;
             }
             run_client(&cfg).await
         }
@@ -282,7 +334,12 @@ async fn run(command: Command) -> Result<()> {
             println!("{n} pareamento(s) removido(s).");
             Ok(())
         }
-        Command::Install => autostart::install(),
+        #[cfg(target_os = "linux")]
+        Command::Install { servidor } => autostart::install(servidor),
+        #[cfg(not(target_os = "linux"))]
+        Command::Install {} => autostart::install(false),
+        Command::Parear { sim } => parear(sim).await,
+        Command::Papel { papel } => mudar_papel(papel).await,
         Command::Stop => {
             match ipc::connect().await {
                 Ok(stream) => {
@@ -337,13 +394,22 @@ async fn run(command: Command) -> Result<()> {
     }
 }
 
+#[cfg(windows)]
+async fn run_client(cfg: &Config) -> Result<()> {
+    // Cliente no Windows: sem bandeja por enquanto (a janela abre pelo menu Iniciar).
+    let control = client::Control::new(&cfg.client);
+    service::spawn(control.clone(), control.status.subscribe());
+    update::spawn_checker();
+    client::run(control, false).await
+}
+
 #[cfg(target_os = "linux")]
 async fn run_client(cfg: &Config) -> Result<()> {
-    let control = linux::client::Control::new(&cfg.client);
+    let control = client::Control::new(&cfg.client);
     linux::tray::spawn(control.clone()).await;
     service::spawn(control.clone(), control.status.subscribe());
     update::spawn_checker();
-    linux::client::run(control, false).await
+    client::run(control, false).await
 }
 
 #[cfg(windows)]
@@ -367,9 +433,27 @@ async fn run_server(cfg: Config, _args: ServerArgs) -> Result<()> {
     server::serve(&cfg.server, platform, events, control).await
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 async fn run_server(cfg: Config, args: ServerArgs) -> Result<()> {
-    tracing::warn!("fora do Windows o servidor é só uma demonstração para testar o cliente");
+    if args.demo {
+        return run_demo(cfg, args).await;
+    }
+    // Servidor sem tela: o teclado e o mouse ligados aqui vão para os clientes.
+    let (platform, events) = server::linux::start(&cfg.server)?;
+    let control = server::Control::new(&cfg.server);
+    service::spawn(control.clone(), control.status());
+    update::spawn_checker();
+    server::serve(&cfg.server, platform, events, control).await
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+async fn run_server(cfg: Config, args: ServerArgs) -> Result<()> {
+    run_demo(cfg, args).await
+}
+
+#[cfg(not(windows))]
+async fn run_demo(cfg: Config, args: ServerArgs) -> Result<()> {
+    tracing::warn!("servidor de demonstração: digita um texto no cliente (para testes)");
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     files::set_outbox_many(tx.clone());
     screen::set_outbox(tx.clone());
@@ -592,4 +676,79 @@ async fn enviar(paths: Vec<std::path::PathBuf>) -> Result<()> {
             TransferState::Cancelled => anyhow::bail!("cancelado"),
         }
     }
+}
+
+/// `crab parear`: espera um pedido de pareamento no Crab que está rodando, mostra o código e
+/// responde.
+async fn parear(sim: bool) -> Result<()> {
+    use crate::{brand::Status, ipc::Event};
+    let stream = ipc::connect().await?;
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    println!("Esperando um computador pedir para parear (2 min)… abra o Crab nele.");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let (peer, code) = loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let ev = tokio::time::timeout(left, proto::read_frame::<_, Event>(&mut rd))
+            .await
+            .context("ninguém pediu para parear em 2 min")??;
+        match ev {
+            Some(Event::State(s)) => {
+                if let Status::Pairing { peer, code } = s.status {
+                    break (peer, code);
+                }
+            }
+            Some(_) => {}
+            None => anyhow::bail!("o Crab fechou o canal"),
+        }
+    };
+    println!("\n\"{peer}\" quer parear. Código: {code}");
+    println!("Confira se o mesmo código aparece no outro computador.");
+    let accept = if sim {
+        true
+    } else {
+        print!("Aceitar? [s/N] ");
+        use std::io::Write;
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        matches!(line.trim(), "s" | "S" | "sim" | "y")
+    };
+    proto::write_frame(&mut wr, &ipc::Cmd::AnswerPairing(accept)).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    println!("{}", if accept { "Pareado." } else { "Recusado." });
+    Ok(())
+}
+
+/// `crab papel`: grava o papel e refaz o início automático; o Crab rodando é trocado.
+async fn mudar_papel(papel: config::Papel) -> Result<()> {
+    config::update(|c| c.papel = Some(papel));
+    println!("Papel: {papel:?}.");
+    // Fecha o Crab rodando (o do papel antigo).
+    if let Ok(stream) = ipc::connect().await {
+        let (_rd, mut wr) = tokio::io::split(stream);
+        let _ = proto::write_frame(&mut wr, &ipc::Cmd::Quit).await;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        autostart::install(papel == config::Papel::Servidor)?;
+    }
+    #[cfg(windows)]
+    {
+        let exe = server::admin::exe_path()?;
+        if server::admin::is_elevated() {
+            let all = config::machine_wide();
+            let user = if all {
+                server::admin::ALL_USERS.to_owned()
+            } else {
+                server::admin::current_user()
+            };
+            server::admin::install(&user, &exe)?;
+        } else if !server::admin::elevate_setup(&exe)? {
+            anyhow::bail!("sem permissão de administrador o papel não muda no início automático");
+        }
+        server::admin::run_task();
+        println!("O Crab subiu como {papel:?}.");
+    }
+    Ok(())
 }

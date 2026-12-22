@@ -130,6 +130,7 @@ fn task_xml(user: &str, exe: &Path) -> String {
             .replace('>', "&gt;")
             .replace('"', "&quot;")
     };
+    let args = crate::config::Papel::current().background_args();
     let all = user == ALL_USERS;
     let user = esc(user);
     let exe = esc(&exe.display().to_string());
@@ -179,7 +180,7 @@ fn task_xml(user: &str, exe: &Path) -> String {
   <Actions Context="Author">
     <Exec>
       <Command>%SystemRoot%\System32\conhost.exe</Command>
-      <Arguments>--headless "{exe}" server --background</Arguments>
+      <Arguments>--headless "{exe}" {args}</Arguments>
     </Exec>
   </Actions>
 </Task>

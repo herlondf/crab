@@ -10,6 +10,10 @@ pub mod focus;
 pub mod admin;
 #[cfg(not(windows))]
 pub mod demo;
+#[cfg(target_os = "linux")]
+pub mod hubfocus;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(windows)]
 pub mod tray;
 #[cfg(windows)]
