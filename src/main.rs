@@ -91,7 +91,20 @@ enum Command {
     /// Esquece os pareamentos desta máquina.
     Unpair,
     /// Liga o início automático (Windows: com o login; Linux: serviço do systemd).
-    Install,
+    Install {
+        /// Linux: instala como servidor (o teclado e o mouse ligados aqui vão para os outros
+        /// computadores; sem tela). Padrão: cliente.
+        #[cfg(target_os = "linux")]
+        #[arg(long)]
+        servidor: bool,
+    },
+    /// Mostra o pedido de pareamento em andamento e aceita (ou recusa) pelo terminal. Para o
+    /// servidor sem tela.
+    Parear {
+        /// Aceita sem perguntar.
+        #[arg(long)]
+        sim: bool,
+    },
     /// Desliga o início automático.
     Uninstall,
     /// Abre o Crab: liga o serviço se preciso e abre a janela (o que os atalhos fazem).
@@ -139,6 +152,11 @@ struct ServerArgs {
     /// Roda sem janela e grava o log num arquivo (usado pelo início automático).
     #[arg(long)]
     background: bool,
+    /// Linux: em vez do servidor de verdade (teclado e mouse deste computador), a
+    /// demonstração, que digita um texto no cliente (para testes).
+    #[cfg(not(windows))]
+    #[arg(long)]
+    demo: bool,
     /// Demonstração (fora do Windows): aceita o pareamento sem perguntar.
     #[cfg(not(windows))]
     #[arg(long)]
@@ -207,7 +225,11 @@ fn init_log(background: bool) -> Result<()> {
         #[cfg(windows)]
         server::windows::detach_console();
     } else {
-        registry.with(fmt::layer()).init();
+        // Cores só no terminal (no journal do serviço viram lixo).
+        use std::io::IsTerminal;
+        registry
+            .with(fmt::layer().with_ansi(std::io::stdout().is_terminal()))
+            .init();
     }
     Ok(())
 }
@@ -282,7 +304,11 @@ async fn run(command: Command) -> Result<()> {
             println!("{n} pareamento(s) removido(s).");
             Ok(())
         }
-        Command::Install => autostart::install(),
+        #[cfg(target_os = "linux")]
+        Command::Install { servidor } => autostart::install(servidor),
+        #[cfg(not(target_os = "linux"))]
+        Command::Install {} => autostart::install(false),
+        Command::Parear { sim } => parear(sim).await,
         Command::Stop => {
             match ipc::connect().await {
                 Ok(stream) => {
@@ -367,9 +393,27 @@ async fn run_server(cfg: Config, _args: ServerArgs) -> Result<()> {
     server::serve(&cfg.server, platform, events, control).await
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 async fn run_server(cfg: Config, args: ServerArgs) -> Result<()> {
-    tracing::warn!("fora do Windows o servidor é só uma demonstração para testar o cliente");
+    if args.demo {
+        return run_demo(cfg, args).await;
+    }
+    // Servidor sem tela: o teclado e o mouse ligados aqui vão para os clientes.
+    let (platform, events) = server::linux::start(&cfg.server)?;
+    let control = server::Control::new(&cfg.server);
+    service::spawn(control.clone(), control.status());
+    update::spawn_checker();
+    server::serve(&cfg.server, platform, events, control).await
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+async fn run_server(cfg: Config, args: ServerArgs) -> Result<()> {
+    run_demo(cfg, args).await
+}
+
+#[cfg(not(windows))]
+async fn run_demo(cfg: Config, args: ServerArgs) -> Result<()> {
+    tracing::warn!("servidor de demonstração: digita um texto no cliente (para testes)");
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     files::set_outbox_many(tx.clone());
     screen::set_outbox(tx.clone());
@@ -592,4 +636,45 @@ async fn enviar(paths: Vec<std::path::PathBuf>) -> Result<()> {
             TransferState::Cancelled => anyhow::bail!("cancelado"),
         }
     }
+}
+
+/// `crab parear`: espera um pedido de pareamento no Crab que está rodando, mostra o código e
+/// responde.
+async fn parear(sim: bool) -> Result<()> {
+    use crate::{brand::Status, ipc::Event};
+    let stream = ipc::connect().await?;
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    println!("Esperando um computador pedir para parear (2 min)… abra o Crab nele.");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let (peer, code) = loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let ev = tokio::time::timeout(left, proto::read_frame::<_, Event>(&mut rd))
+            .await
+            .context("ninguém pediu para parear em 2 min")??;
+        match ev {
+            Some(Event::State(s)) => {
+                if let Status::Pairing { peer, code } = s.status {
+                    break (peer, code);
+                }
+            }
+            Some(_) => {}
+            None => anyhow::bail!("o Crab fechou o canal"),
+        }
+    };
+    println!("\n\"{peer}\" quer parear. Código: {code}");
+    println!("Confira se o mesmo código aparece no outro computador.");
+    let accept = if sim {
+        true
+    } else {
+        print!("Aceitar? [s/N] ");
+        use std::io::Write;
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        matches!(line.trim(), "s" | "S" | "sim" | "y")
+    };
+    proto::write_frame(&mut wr, &ipc::Cmd::AnswerPairing(accept)).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    println!("{}", if accept { "Pareado." } else { "Recusado." });
+    Ok(())
 }
