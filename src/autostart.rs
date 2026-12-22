@@ -148,8 +148,9 @@ mod imp {
     fn run_command(exe: &std::path::Path) -> String {
         // conhost --headless roda o programa de console sem abrir janela nenhuma.
         format!(
-            "conhost.exe --headless \"{}\" server --background",
-            exe.display()
+            "conhost.exe --headless \"{}\" {}",
+            exe.display(),
+            crate::config::Papel::current().background_args()
         )
     }
 
@@ -207,7 +208,7 @@ mod imp {
         }
         if let Ok(exe) = std::env::current_exe() {
             let _ = Command::new(exe)
-                .args(["server", "--background"])
+                .args(crate::config::Papel::current().background_args().split(' '))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

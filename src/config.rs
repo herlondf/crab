@@ -15,6 +15,10 @@ use crate::proto;
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// O papel deste computador (padrão: servidor no Windows, cliente no Linux). Muda com
+    /// `crab papel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub papel: Option<Papel>,
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
@@ -81,6 +85,38 @@ impl Default for ClientConfig {
             server: "auto".into(),
             share_screen: false,
             share_audio: false,
+        }
+    }
+}
+
+/// Servidor: o teclado e o mouse ficam aqui. Cliente: recebe de um servidor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Papel {
+    Servidor,
+    Cliente,
+}
+
+impl Papel {
+    /// O papel valendo (o padrão de cada sistema se não houver no config.toml).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn current() -> Self {
+        Config::load()
+            .ok()
+            .and_then(|c| c.papel)
+            .unwrap_or(if cfg!(windows) {
+                Papel::Servidor
+            } else {
+                Papel::Cliente
+            })
+    }
+
+    /// O comando do serviço em segundo plano.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn background_args(self) -> &'static str {
+        match self {
+            Papel::Servidor => "server --background",
+            Papel::Cliente => "client --background",
         }
     }
 }
