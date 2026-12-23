@@ -92,7 +92,11 @@ mod imp {
         // de quem chamou, para não morrer junto; nem todo job deixa.
         let spawn = |flags: u32| {
             Command::new(&exe)
-                .args(["server", "--background"])
+                .args(
+                    crate::config::Papel::current()
+                        .background_args()
+                        .split(' '),
+                )
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
