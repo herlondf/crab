@@ -50,6 +50,10 @@ pub struct ServerConfig {
     /// Onde escutar: `auto` (placa da rede local), um IP ou o nome de uma placa.
     pub bind: String,
     pub port: u16,
+    /// Servidor sem tela (Linux): os clientes da esquerda para a direita, pelo nome
+    /// (`crab ordem`). Os que não estão aqui ficam depois, na ordem em que conectaram.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ordem: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -60,6 +64,7 @@ impl Default for ServerConfig {
             switch_key: "ScrollLock".into(),
             bind: "auto".into(),
             port: proto::PORT,
+            ordem: Vec::new(),
         }
     }
 }

@@ -110,6 +110,10 @@ enum Command {
         #[arg(long)]
         servidor: bool,
     },
+    /// Servidor sem tela: a posição dos clientes, da esquerda para a direita, pelo nome (como
+    /// `crab info` mostra). Sem nomes, mostra a ordem atual. Reinicia o serviço.
+    #[cfg(target_os = "linux")]
+    Ordem { nomes: Vec<String> },
     /// Muda o papel deste computador: `servidor` (o teclado e o mouse ficam aqui) ou
     /// `cliente` (recebe de um servidor). Refaz o início automático (no Windows pede o UAC).
     Papel {
@@ -340,6 +344,8 @@ async fn run(command: Command) -> Result<()> {
         Command::Install {} => autostart::install(false),
         Command::Parear { sim } => parear(sim).await,
         Command::Papel { papel } => mudar_papel(papel).await,
+        #[cfg(target_os = "linux")]
+        Command::Ordem { nomes } => ordem(&cfg, nomes),
         Command::Stop => {
             match ipc::connect().await {
                 Ok(stream) => {
@@ -749,6 +755,45 @@ async fn mudar_papel(papel: config::Papel) -> Result<()> {
         }
         server::admin::run_task();
         println!("O Crab subiu como {papel:?}.");
+    }
+    Ok(())
+}
+
+/// `crab ordem`: grava a posição dos clientes do servidor sem tela e reinicia o serviço.
+#[cfg(target_os = "linux")]
+fn ordem(cfg: &Config, nomes: Vec<String>) -> Result<()> {
+    let pareados: Vec<String> = config::Peers::load()
+        .map(|p| p.clients.into_iter().map(|c| c.name).collect())
+        .unwrap_or_default();
+    if nomes.is_empty() {
+        if cfg.server.ordem.is_empty() {
+            println!("Sem ordem: os clientes ficam na ordem em que conectam.");
+        } else {
+            println!(
+                "Da esquerda para a direita: {}",
+                cfg.server.ordem.join(", ")
+            );
+        }
+        println!("Pareados: {}", pareados.join(", "));
+        println!("Para mudar: crab ordem <nome> <nome> ... (da esquerda para a direita)");
+        return Ok(());
+    }
+    for n in &nomes {
+        if !pareados.iter().any(|p| p.eq_ignore_ascii_case(n)) {
+            println!(
+                "Aviso: \"{n}\" não está pareado (pareados: {}).",
+                pareados.join(", ")
+            );
+        }
+    }
+    config::update(|c| c.server.ordem = nomes.clone());
+    println!("Da esquerda para a direita: {}", nomes.join(", "));
+    if std::process::Command::new("systemctl")
+        .args(["--user", "try-restart", "crab.service"])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        println!("Serviço reiniciado: os clientes reconectam em alguns segundos.");
     }
     Ok(())
 }

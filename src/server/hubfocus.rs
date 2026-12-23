@@ -1,7 +1,9 @@
 //! Foco do servidor sem tela (concentrador): o teclado e o mouse ligados nele vão sempre para
 //! algum cliente.
 //!
-//! Os clientes ficam lado a lado, na ordem em que conectaram: o cursor sai pela borda direita
+//! Os clientes ficam lado a lado, da esquerda para a direita na ordem de `[server] ordem` (os
+//! nomes; `crab ordem`), e os que não estão nela depois, na ordem em que conectaram: o cursor
+//! sai pela borda direita
 //! de um e entra pela esquerda do próximo (e o contrário), na mesma altura relativa. A tecla de
 //! troca passa para o próximo (e do último volta ao primeiro). O mouse chega em movimento
 //! relativo (direto do dispositivo), com uma aceleração leve.
@@ -24,10 +26,14 @@ const MAX_GAIN: f64 = 3.5;
 struct Slot {
     id: ClientId,
     screen: Rect,
+    /// Posição na ordem configurada (`usize::MAX`: fora dela, vai para o fim).
+    rank: usize,
 }
 
 pub struct Hub {
     switch_key: u32,
+    /// Nomes dos clientes, da esquerda para a direita.
+    order: Vec<String>,
     clients: Vec<Slot>,
     active: Option<ClientId>,
     cursor: (f64, f64),
@@ -39,9 +45,10 @@ pub struct Hub {
 pub type Out = Vec<(ClientId, Msg)>;
 
 impl Hub {
-    pub fn new(switch_key: u32) -> Self {
+    pub fn new(switch_key: u32, order: Vec<String>) -> Self {
         Self {
             switch_key,
+            order,
             clients: Vec::new(),
             active: None,
             cursor: (0.0, 0.0),
@@ -74,12 +81,21 @@ impl Hub {
 
     /// Um cliente conectou (`Some`, com a tela) ou saiu (`None`). O primeiro a chegar ganha o
     /// foco; se o do foco sai, o foco vai para outro.
-    pub fn set_client(&mut self, id: ClientId, screen: Option<Rect>) -> Out {
-        match screen {
-            Some(screen) => {
+    pub fn set_client(&mut self, id: ClientId, client: Option<(&str, Rect)>) -> Out {
+        match client {
+            Some((name, screen)) => {
                 match self.clients.iter_mut().find(|s| s.id == id) {
                     Some(s) => s.screen = screen,
-                    None => self.clients.push(Slot { id, screen }),
+                    None => {
+                        let rank = self
+                            .order
+                            .iter()
+                            .position(|n| n.eq_ignore_ascii_case(name))
+                            .unwrap_or(usize::MAX);
+                        // Depois dos de posição menor ou igual: entre iguais, quem chegou antes.
+                        let at = self.clients.partition_point(|s| s.rank <= rank);
+                        self.clients.insert(at, Slot { id, screen, rank });
+                    }
                 }
                 if self.active.is_none() {
                     return self.enter_center(id);
@@ -239,16 +255,16 @@ mod tests {
     };
 
     fn hub() -> Hub {
-        let mut h = Hub::new(KEY_SCROLLLOCK);
-        h.set_client(A, Some(SCREEN));
-        h.set_client(B, Some(SCREEN));
+        let mut h = Hub::new(KEY_SCROLLLOCK, Vec::new());
+        h.set_client(A, Some(("x", SCREEN)));
+        h.set_client(B, Some(("x", SCREEN)));
         h
     }
 
     #[test]
     fn primeiro_a_chegar_ganha_o_foco_no_meio() {
-        let mut h = Hub::new(KEY_SCROLLLOCK);
-        let out = h.set_client(A, Some(SCREEN));
+        let mut h = Hub::new(KEY_SCROLLLOCK, Vec::new());
+        let out = h.set_client(A, Some(("x", SCREEN)));
         assert_eq!(out, vec![(A, Msg::Enter { x: 960.0, y: 540.0 })]);
         assert_eq!(h.active(), Some(A));
     }
@@ -358,5 +374,14 @@ mod tests {
             panic!()
         };
         assert!(*x > 960.0 + 20.0, "{x}");
+    }
+
+    #[test]
+    fn ordem_configurada_vale_em_qualquer_ordem_de_conexao() {
+        let mut h = Hub::new(KEY_SCROLLLOCK, vec!["esquerda".into(), "direita".into()]);
+        h.set_client(B, Some(("direita", SCREEN)));
+        h.set_client(3, Some(("outro", SCREEN)));
+        h.set_client(A, Some(("Esquerda", SCREEN)));
+        assert_eq!(h.ids(), vec![A, B, 3]);
     }
 }

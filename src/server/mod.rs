@@ -71,7 +71,8 @@ pub use focus::{ALL, ClientId, Place};
 
 pub trait Platform: Send + Sync + 'static {
     /// Um cliente começou a sessão (`Some`, com a tela e o lado dele) ou saiu (`None`).
-    fn set_client(&self, id: ClientId, client: Option<(Rect, Place)>);
+    /// O cliente `name` conectou (`Some`, com a tela e a posição) ou saiu (`None`).
+    fn set_client(&self, id: ClientId, name: &str, client: Option<(Rect, Place)>);
     /// Texto do clipboard que veio do cliente.
     /// Texto copiado no cliente `from`.
     fn set_clipboard(&self, from: ClientId, text: String);
@@ -436,7 +437,7 @@ pub async fn serve(
 
 /// A conta deste processo é a que está na tela (console)?
 #[cfg(windows)]
-fn session_active() -> bool {
+pub(crate) fn session_active() -> bool {
     use ::windows::Win32::System::{
         RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
         Threading::GetCurrentProcessId,
@@ -457,7 +458,7 @@ fn session_active() -> bool {
 }
 
 #[cfg(not(windows))]
-fn session_active() -> bool {
+pub(crate) fn session_active() -> bool {
     true
 }
 
@@ -767,7 +768,7 @@ impl Server {
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
         W: tokio::io::AsyncWrite + Unpin,
     {
-        self.platform.set_client(id, Some(place));
+        self.platform.set_client(id, peer, Some(place));
 
         // Leitura numa task: `read_msg` não pode ser cancelado no meio.
         let (in_tx, mut incoming) = mpsc::unbounded_channel();
@@ -898,7 +899,7 @@ impl Server {
 
         reader.abort();
         self.control.net.cancel_test();
-        self.platform.set_client(id, None);
+        self.platform.set_client(id, peer, None);
         crate::files::set_peer(id, None);
         crate::screen::unregister(id);
         result

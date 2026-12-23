@@ -473,7 +473,7 @@ fn handle_mouse(hooks: &Hooks, message: u32, info: &MSLLHOOKSTRUCT) -> bool {
 struct WinPlatform;
 
 impl Platform for WinPlatform {
-    fn set_client(&self, id: ClientId, client: Option<(Rect, Place)>) {
+    fn set_client(&self, id: ClientId, _name: &str, client: Option<(Rect, Place)>) {
         if let Some(hooks) = HOOKS.get() {
             let out = hooks.focus.lock().unwrap().set_client(id, client);
             apply(hooks, out);

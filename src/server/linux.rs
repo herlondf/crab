@@ -62,14 +62,14 @@ pub fn start(cfg: &ServerConfig) -> Result<(Arc<dyn Platform>, Events)> {
     crate::files::set_outbox_many(tx.clone());
     crate::screen::set_outbox(tx.clone());
     let shared = Arc::new(Shared {
-        hub: Mutex::new(Hub::new(switch_key)),
+        hub: Mutex::new(Hub::new(switch_key, cfg.ordem.clone())),
         tx,
         grab: watch::Sender::new(false),
     });
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     tokio::spawn(process(shared.clone(), in_rx));
     tokio::spawn(watch_devices(shared.clone(), in_tx));
-    info!(tecla = %cfg.switch_key, "servidor sem tela: teclado e mouse deste computador vão para os clientes");
+    info!(tecla = %cfg.switch_key, ordem = ?cfg.ordem, "servidor sem tela: teclado e mouse deste computador vão para os clientes");
     Ok((Arc::new(LinuxPlatform(shared)), rx))
 }
 
@@ -258,10 +258,10 @@ async fn read_device(
 struct LinuxPlatform(Arc<Shared>);
 
 impl Platform for LinuxPlatform {
-    fn set_client(&self, id: ClientId, client: Option<(Rect, Place)>) {
+    fn set_client(&self, id: ClientId, name: &str, client: Option<(Rect, Place)>) {
         let (out, any) = {
             let mut hub = self.0.hub.lock().unwrap();
-            let out = hub.set_client(id, client.map(|(r, _)| r));
+            let out = hub.set_client(id, client.map(|(r, _)| (name, r)));
             (out, hub.has_clients())
         };
         for m in out {

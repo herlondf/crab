@@ -322,6 +322,18 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
             control.status.send_replace(Status::Searching);
         }
 
+        // Windows com várias contas logadas: só conecta o Crab da conta que está na tela (os
+        // outros derrubariam um ao outro no servidor). Troca de conta: este solta e o outro
+        // assume.
+        if !crate::server::session_active() {
+            info!("esta conta não está na tela: esperando");
+            control.status.send_replace(Status::Searching);
+            while !crate::server::session_active() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            info!("esta conta voltou para a tela");
+        }
+
         let started = Instant::now();
         let result = tokio::select! {
             r = connect_once(
@@ -337,6 +349,7 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
             ) => Some(r),
             _ = paused.wait_for(|p| *p) => None,
             _ = control.reconnect.notified() => None,
+            _ = left_screen() => None,
         };
         injector.send(Input::ReleaseAll)?;
         let Some(result) = result else {
@@ -1020,4 +1033,15 @@ fn autostart_state() -> Option<bool> {
 #[cfg(windows)]
 fn autostart_state() -> Option<bool> {
     Some(crate::autostart::is_enabled())
+}
+
+/// Termina quando a conta deste processo sai da tela (outra conta do Windows assumiu).
+async fn left_screen() {
+    if cfg!(not(windows)) {
+        return std::future::pending().await;
+    }
+    while crate::server::session_active() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    info!("outra conta está na tela: desconectando");
 }

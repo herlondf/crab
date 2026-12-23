@@ -44,7 +44,7 @@ impl Demo {
 }
 
 impl Platform for Demo {
-    fn set_client(&self, id: ClientId, client: Option<(Rect, Place)>) {
+    fn set_client(&self, id: ClientId, _name: &str, client: Option<(Rect, Place)>) {
         let mut scripts = self.scripts.lock().unwrap();
         if let Some(old) = scripts.remove(&id) {
             old.abort();
