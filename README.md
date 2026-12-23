@@ -148,8 +148,12 @@ Notebook com a tampa fechada: `HandleLidSwitch=ignore` no `/etc/systemd/logind.c
 
 - Enquanto houver cliente conectado, o teclado e o mouse dele **vão só para os clientes** (o
   próprio computador não recebe). Sem cliente, voltam para ele.
-- Os clientes ficam **lado a lado**, na ordem em que conectaram: o cursor passa pela borda; a
-  tecla de troca (`ScrollLock`) percorre todos.
+- **Onde fica cada computador**: na janela do Crab de qualquer cliente, em "Computadores do
+  servidor", arraste cada um para o lado certo (esquerda, direita, em cima, embaixo), como os
+  monitores nas configurações de tela. O cursor passa onde eles se encostam. Ali também fica a
+  tecla de troca (`ScrollLock`), que percorre todos. Pelo terminal do servidor: `crab ordem`.
+- **Quais dispositivos**: em "Dispositivos do servidor", cada teclado e mouse ligado nele tem uma
+  caixa; desmarcado, ele fica só no servidor.
 - **Parear** sem tela: `crab parear` (pelo SSH) mostra o código do pedido e aceita.
 - O texto copiado num cliente vai para os outros.
 
@@ -235,6 +239,7 @@ Arrastando algo (botão do mouse apertado), o cursor não troca de máquina.
 | `crab enviar <arquivos ou pastas>` | Manda ao outro computador (ele pergunta onde salvar) e mostra o andamento |
 | `crab rede` | A placa de rede e a latência; `--testar` roda o teste de 30 s, `--otimizar` aplica a otimização |
 | `crab papel cliente` / `servidor` | Muda o papel deste computador e refaz o início automático (Windows: um UAC) |
+| `crab ordem <nome> ...` | Servidor sem tela: os clientes da esquerda para a direita (sem nomes, mostra) |
 | `crab parear` | Mostra o pedido de pareamento e aceita (para o servidor sem tela; `--sim` aceita direto) |
 | `crab install --servidor` | Linux: instala como servidor sem tela |
 | `crab info` | Placas de rede e a escolhida, certificado, pareamentos, caminho da configuração |

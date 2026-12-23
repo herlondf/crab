@@ -71,9 +71,15 @@ pub use focus::{ALL, ClientId, Place};
 
 pub trait Platform: Send + Sync + 'static {
     /// Um cliente começou a sessão (`Some`, com a tela e o lado dele) ou saiu (`None`).
-    fn set_client(&self, id: ClientId, client: Option<(Rect, Place)>);
+    /// O cliente `name` conectou (`Some`, com a tela e a posição) ou saiu (`None`).
+    fn set_client(&self, id: ClientId, name: &str, client: Option<(Rect, Place)>);
     /// Texto do clipboard que veio do cliente.
-    fn set_clipboard(&self, text: String);
+    /// Texto copiado no cliente `from`.
+    fn set_clipboard(&self, from: ClientId, text: String);
+    /// O cliente quer ver a disposição (servidor sem tela; os outros não têm).
+    fn want_layout(&self, _id: ClientId) {}
+    /// Disposição nova vinda de um cliente (servidor sem tela).
+    fn set_layout(&self, _layout: crate::proto::HubLayout) {}
     /// Pergunta ao usuário se aceita o pareamento. Pode bloquear.
     fn confirm_pairing(&self, name: &str, code: &str) -> bool;
     /// A janela respondeu ao pareamento: fecha a pergunta de [`Self::confirm_pairing`].
@@ -435,7 +441,7 @@ pub async fn serve(
 
 /// A conta deste processo é a que está na tela (console)?
 #[cfg(windows)]
-fn session_active() -> bool {
+pub(crate) fn session_active() -> bool {
     use ::windows::Win32::System::{
         RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
         Threading::GetCurrentProcessId,
@@ -456,7 +462,7 @@ fn session_active() -> bool {
 }
 
 #[cfg(not(windows))]
-fn session_active() -> bool {
+pub(crate) fn session_active() -> bool {
     true
 }
 
@@ -500,7 +506,15 @@ impl Server {
                 .find(|(_, c)| c.fingerprint == fingerprint)
                 .map(|(&id, c)| (id, c.name.clone()))
                 .context("conexão de áudio de um computador sem sessão")?;
-            let audio = crate::audio::server::register(id, &name)?;
+            let audio = match crate::audio::server::register(id, &name) {
+                Ok(a) => a,
+                Err(err) => {
+                    // O cliente para de tentar nesta sessão (os antigos tentam de novo).
+                    let _ = proto::write_msg(&mut tls, &Msg::AudioUnavailable).await;
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls).await;
+                    return Err(err);
+                }
+            };
             let mut mic = audio.mic.resubscribe();
             info!(%peer_addr, %name, "conexão de áudio aberta");
             let (mut rd, mut wr) = tokio::io::split(tls);
@@ -766,7 +780,7 @@ impl Server {
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
         W: tokio::io::AsyncWrite + Unpin,
     {
-        self.platform.set_client(id, Some(place));
+        self.platform.set_client(id, peer, Some(place));
 
         // Leitura numa task: `read_msg` não pode ser cancelado no meio.
         let (in_tx, mut incoming) = mpsc::unbounded_channel();
@@ -830,7 +844,7 @@ impl Server {
                             Some(Ok(Some(Msg::Clipboard { text }))) => {
                                 debug!(bytes = text.len(), "clipboard do cliente");
                                 crate::files::note_text();
-                                self.platform.set_clipboard(text);
+                                self.platform.set_clipboard(id, text);
                             }
                             Some(Ok(Some(Msg::Features))) => {
                                 debug!("o cliente entende arquivos");
@@ -862,6 +876,11 @@ impl Server {
                                     latency.record(sent.elapsed());
                                     self.control.net.record(sent.elapsed());
                                 }
+                            }
+                            Some(Ok(Some(Msg::LayoutWanted))) => self.platform.want_layout(id),
+                            Some(Ok(Some(Msg::SetLayout(layout)))) => {
+                                info!(%peer, "disposição nova vinda do cliente");
+                                self.platform.set_layout(layout);
                             }
                             Some(Ok(Some(other))) => debug!(?other, "mensagem ignorada"),
                             Some(Ok(None)) | None => return Ok(()),
@@ -897,7 +916,7 @@ impl Server {
 
         reader.abort();
         self.control.net.cancel_test();
-        self.platform.set_client(id, None);
+        self.platform.set_client(id, peer, None);
         crate::files::set_peer(id, None);
         crate::screen::unregister(id);
         result
@@ -990,6 +1009,9 @@ impl crate::service::Backend for Control {
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
             update_note: crate::update::state().note,
+            server_layout: None,
+            focus_here: None,
+            server_audio: None,
         }
     }
 
@@ -1063,7 +1085,10 @@ impl crate::service::Backend for Control {
                     Err(err) => warn!("não deu para gravar: {err:#}"),
                 }
             }
-            Cmd::SetShareScreen(_) | Cmd::WatchScreen | Cmd::SetShareAudio(_) => {}
+            Cmd::SetShareScreen(_)
+            | Cmd::WatchScreen
+            | Cmd::SetShareAudio(_)
+            | Cmd::SetServerLayout(_) => {}
         }
     }
 }

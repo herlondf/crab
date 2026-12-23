@@ -14,7 +14,8 @@ pub const VERSION: u16 = 1;
 /// cliente continua mandando `VERSION` no `Hello`, para não ser recusado por servidor antigo.
 /// 3: também a tela (miniatura e tela cheia, `ScreenShare` e companhia).
 /// 4: também o som e o microfone (`AudioOpen`, `Audio`).
-pub const FEATURES: u16 = 4;
+/// 5: a disposição do servidor sem tela editável pelos clientes (`LayoutWanted` e companhia).
+pub const FEATURES: u16 = 5;
 /// Versão do `Welcome` a partir da qual o servidor entende arquivos.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
 pub const FILES_SINCE: u16 = 2;
@@ -24,6 +25,44 @@ pub const SCREEN_SINCE: u16 = 3;
 /// Versão do `Welcome` a partir da qual o servidor toca o som e manda o microfone.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const AUDIO_SINCE: u16 = 4;
+/// Versão do `Welcome` a partir da qual o servidor entende `LayoutWanted` e `SetLayout`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const LAYOUT_SINCE: u16 = 5;
+
+/// A disposição do servidor sem tela: os computadores numa área só, como os monitores nas
+/// configurações de tela do sistema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubLayout {
+    /// Tecla que troca de computador.
+    pub switch_key: String,
+    pub clients: Vec<HubClient>,
+    /// O computador com o teclado e o mouse agora.
+    pub active: Option<String>,
+    /// Teclados e mouses ligados no servidor.
+    pub devices: Vec<HubDevice>,
+}
+
+/// Um teclado ou mouse ligado no servidor sem tela.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubDevice {
+    pub name: String,
+    /// `teclado` ou `mouse`.
+    pub kind: String,
+    /// Vai para os clientes (`false`: fica só no servidor).
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubClient {
+    pub name: String,
+    pub connected: bool,
+    /// Canto de cima à esquerda, na área de todos (pixels).
+    pub x: i32,
+    pub y: i32,
+    /// Tamanho das telas do computador (todas juntas).
+    pub width: u32,
+    pub height: u32,
+}
 
 /// Porta TCP padrão.
 pub const PORT: u16 = 24801;
@@ -181,6 +220,17 @@ pub enum Msg {
     Audio {
         data: Vec<u8>,
     },
+
+    // ---- Disposição do servidor sem tela (só entre lados com `FEATURES` >= 5)
+    /// Cliente: quer ver a disposição (recebe `Layout` agora e a cada mudança).
+    LayoutWanted,
+    /// Servidor: a disposição atual.
+    Layout(HubLayout),
+    /// Cliente: grava esta disposição (o servidor manda o `Layout` novo a todos que querem ver).
+    SetLayout(HubLayout),
+    /// Servidor, na conexão de áudio: aqui não tem som nem microfone (o cliente não tenta de
+    /// novo nesta sessão).
+    AudioUnavailable,
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &Msg) -> Result<()> {

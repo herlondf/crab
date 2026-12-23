@@ -198,6 +198,9 @@ mod tests {
                 update_available: None,
                 update_status: None,
                 update_note: None,
+                server_layout: None,
+                focus_here: None,
+                server_audio: None,
             }
         }
 

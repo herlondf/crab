@@ -81,6 +81,12 @@ pub struct State {
     pub update_status: Option<String>,
     /// Resultado de "Procurar atualização".
     pub update_note: Option<String>,
+    /// Cliente conectado a um servidor sem tela: a disposição dos computadores, editável.
+    pub server_layout: Option<crate::proto::HubLayout>,
+    /// Cliente conectado: o teclado e o mouse do servidor estão aqui agora?
+    pub focus_here: Option<bool>,
+    /// Cliente: `Some(false)` quando o servidor não tem som.
+    pub server_audio: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -172,6 +178,8 @@ pub enum Cmd {
     CheckUpdate,
     /// Cliente: usar o som e o microfone do servidor (reinicia o Crab).
     SetShareAudio(bool),
+    /// Cliente: grava a disposição do servidor sem tela.
+    SetServerLayout(crate::proto::HubLayout),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -477,6 +485,9 @@ mod tests {
             update_available: Some("0.5.0".into()),
             update_status: None,
             update_note: None,
+            server_layout: None,
+            focus_here: None,
+            server_audio: None,
         };
         let (mut a, mut b) = tokio::io::duplex(1 << 16);
         write_frame(&mut a, &Event::State(Box::new(state.clone())))

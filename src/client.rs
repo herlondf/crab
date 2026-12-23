@@ -1,11 +1,11 @@
-//! Cliente no Fedora: recebe os eventos do servidor e injeta no Wayland.
+//! Cliente (Linux com Wayland ou Windows): recebe os eventos do servidor e injeta.
 //!
 //! A sessão do portal abre uma vez e vale enquanto o processo viver. A conexão com o servidor
 //! cai e volta (RF09): a cada queda o cliente solta toda tecla e procura o servidor de novo.
 
 use std::{
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -93,6 +93,15 @@ pub struct Control {
     audio_ready: std::sync::atomic::AtomicBool,
     /// A tela está pronta para ser mostrada (portal e GStreamer ok).
     screen_ready: std::sync::atomic::AtomicBool,
+    /// A disposição do servidor sem tela, quando conectado a um que tem.
+    layout: std::sync::Mutex<Option<crate::proto::HubLayout>>,
+    /// Disposição mudada na janela, esperando ir ao servidor.
+    layout_send: std::sync::Mutex<Option<crate::proto::HubLayout>>,
+    layout_notify: Notify,
+    /// O teclado e o mouse do servidor estão neste computador agora.
+    focus_here: std::sync::atomic::AtomicBool,
+    /// O servidor respondeu que não tem som (nesta conexão).
+    server_no_audio: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Control {
@@ -110,6 +119,11 @@ impl Control {
             share_audio: cfg.share_audio,
             audio_ready: Default::default(),
             screen_ready: Default::default(),
+            layout: Default::default(),
+            layout_send: Default::default(),
+            layout_notify: Notify::new(),
+            focus_here: Default::default(),
+            server_no_audio: Default::default(),
         })
     }
 
@@ -207,6 +221,14 @@ impl crate::service::Backend for Control {
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
             update_note: crate::update::state().note,
+            server_layout: if connected {
+                self.layout.lock().unwrap().clone()
+            } else {
+                None
+            },
+            focus_here: connected.then(|| self.focus_here.load(Ordering::Relaxed)),
+            server_audio: (connected && self.server_no_audio.load(Ordering::Relaxed))
+                .then_some(false),
         }
     }
 
@@ -229,6 +251,10 @@ impl crate::service::Backend for Control {
             Cmd::Quit => self.quit(),
             Cmd::Update => crate::update::start_update(),
             Cmd::CheckUpdate => crate::update::check_now(),
+            Cmd::SetServerLayout(layout) => {
+                *self.layout_send.lock().unwrap() = Some(layout);
+                self.layout_notify.notify_one();
+            }
             Cmd::SetSide(_)
             | Cmd::SetSwitchKey(_)
             | Cmd::AnswerPairing(_)
@@ -322,6 +348,18 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
             control.status.send_replace(Status::Searching);
         }
 
+        // Windows com várias contas logadas: só conecta o Crab da conta que está na tela (os
+        // outros derrubariam um ao outro no servidor). Troca de conta: este solta e o outro
+        // assume.
+        if !crate::server::session_active() {
+            info!("esta conta não está na tela: esperando");
+            control.status.send_replace(Status::Searching);
+            while !crate::server::session_active() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            info!("esta conta voltou para a tela");
+        }
+
         let started = Instant::now();
         let result = tokio::select! {
             r = connect_once(
@@ -337,6 +375,7 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
             ) => Some(r),
             _ = paused.wait_for(|p| *p) => None,
             _ = control.reconnect.notified() => None,
+            _ = left_screen() => None,
         };
         injector.send(Input::ReleaseAll)?;
         let Some(result) = result else {
@@ -603,13 +642,26 @@ async fn connect_once(
         )
         .await?;
     }
+    // A disposição do servidor sem tela: a janela mostra e muda.
+    *control.layout.lock().unwrap() = None;
+    control.focus_here.store(false, Ordering::Relaxed);
+    control.server_no_audio.store(false, Ordering::Relaxed);
+    if features >= proto::LAYOUT_SINCE {
+        proto::write_msg(&mut wr, &Msg::LayoutWanted).await?;
+    }
     let mut stream_task: Option<tokio::task::JoinHandle<()>> = None;
     // O som e o microfone: só com servidor que entende.
     let audio_task = (audio_ok && features >= proto::AUDIO_SINCE).then(|| {
         let link = link.clone();
+        let no_audio = control.server_no_audio.clone();
         tokio::spawn(async move {
             loop {
                 if let Err(err) = run_audio(&link).await {
+                    if err.is::<NoAudio>() {
+                        no_audio.store(true, Ordering::Relaxed);
+                        info!("o servidor não tem som nem microfone: o som fica deste computador");
+                        return;
+                    }
                     warn!("som e microfone: {err:#}");
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
@@ -632,6 +684,8 @@ async fn connect_once(
         }
     });
 
+    // O último texto mandado ao servidor: se ele voltar, não regrava (perderia a formatação).
+    let mut clip_sent: Option<String> = None;
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut last_seen = Instant::now();
     let mut ping_sent: Option<Instant> = None;
@@ -643,6 +697,13 @@ async fn connect_once(
     let result: Result<()> = async {
         loop {
             tokio::select! {
+                _ = control.layout_notify.notified() => {
+                    let layout = control.layout_send.lock().unwrap().take();
+                    if let Some(layout) = layout {
+                        info!("disposição nova para o servidor");
+                        proto::write_msg(&mut wr, &Msg::SetLayout(layout)).await?;
+                    }
+                }
                 first = incoming.recv() => {
                     last_seen = Instant::now();
                     // Pega também o que já chegou junto e junta os movimentos: só a posição
@@ -670,6 +731,10 @@ async fn connect_once(
                     for msg in proto::coalesce(batch) {
                         match msg {
                             Msg::Ping => proto::write_msg(&mut wr, &Msg::Pong).await?,
+                            Msg::Layout(layout) => {
+                                debug!(?layout, "disposição do servidor");
+                                *control.layout.lock().unwrap() = Some(layout);
+                            }
                             Msg::Pong => {
                                 if let Some(sent) = ping_sent.take() {
                                     control.net.record(sent.elapsed());
@@ -689,8 +754,11 @@ async fn connect_once(
                                 }
                             }
                             Msg::Clipboard { text } => {
-                                if let Some(clipboard) = clipboard {
+                                if clip_sent.as_deref() == Some(text.as_str()) {
+                                    debug!("clipboard do servidor igual ao copiado aqui: ignorado");
+                                } else if let Some(clipboard) = clipboard {
                                     debug!(bytes = text.len(), "clipboard do servidor");
+                                    clip_sent = None;
                                     clipboard.write(text).await?;
                                 }
                             }
@@ -722,7 +790,14 @@ async fn connect_once(
                                     crate::files::push(id, |sends| link.open(id, sends)).await;
                                 });
                             }
-                            other => apply(injector, other)?,
+                            other => {
+                                match other {
+                                    Msg::Enter { .. } => control.focus_here.store(true, Ordering::Relaxed),
+                                    Msg::Leave => control.focus_here.store(false, Ordering::Relaxed),
+                                    _ => {}
+                                }
+                                apply(injector, other)?
+                            }
                         }
                     }
                     if let Some(end) = ended {
@@ -752,6 +827,7 @@ async fn connect_once(
                             Ok(Some(text)) if !text.is_empty() => {
                                 let text = proto::clip_text(&text).to_owned();
                                 debug!(bytes = text.len(), "clipboard para o servidor");
+                                clip_sent = Some(text.clone());
                                 proto::write_msg(&mut wr, &Msg::Clipboard { text }).await?;
                             }
                             Ok(_) => {}
@@ -876,19 +952,43 @@ async fn run_audio(_link: &DataLink) -> Result<()> {
     std::future::pending().await
 }
 
+/// O servidor respondeu que não tem som (servidor sem tela no Linux): não tenta de novo.
+#[derive(Debug)]
+struct NoAudio;
+
+impl std::fmt::Display for NoAudio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("o servidor não tem som")
+    }
+}
+
+impl std::error::Error for NoAudio {}
+
 #[cfg(target_os = "linux")]
 async fn run_audio(link: &DataLink) -> Result<()> {
     use crate::audio::client;
+    // A conexão antes dos dispositivos: se o servidor não tiver som, nada é criado (cada
+    // saída criada e removida aparece como aviso de dispositivo de som na tela).
+    let conn = link.open_audio().await?;
+    let (mut rd, mut wr) = tokio::io::split(conn);
+    let first = match timeout(Duration::from_millis(400), proto::read_msg(&mut rd)).await {
+        Ok(Ok(Some(Msg::AudioUnavailable))) => return Err(NoAudio.into()),
+        Ok(Ok(Some(m))) => Some(m),
+        Ok(Ok(None)) => bail!("o servidor fechou a conexão de áudio"),
+        Ok(Err(err)) => return Err(err),
+        Err(_) => None,
+    };
     let _devices = if client::test_mode() {
         None
     } else {
         Some(tokio::task::spawn_blocking(client::Devices::create).await??)
     };
     let mut received = 0usize;
-    let conn = link.open_audio().await?;
-    let (mut rd, mut wr) = tokio::io::split(conn);
     let (_cap, mut chunks) = client::capture()?;
     let (_play, mut mic) = client::playback()?;
+    if let Some(Msg::Audio { data }) = first {
+        client::write_mic(&mut mic, &data).await?;
+    }
     let reader = async {
         loop {
             match timeout(Duration::from_secs(30), proto::read_msg(&mut rd)).await {
@@ -1014,4 +1114,15 @@ fn autostart_state() -> Option<bool> {
 #[cfg(windows)]
 fn autostart_state() -> Option<bool> {
     Some(crate::autostart::is_enabled())
+}
+
+/// Termina quando a conta deste processo sai da tela (outra conta do Windows assumiu).
+async fn left_screen() {
+    if cfg!(not(windows)) {
+        return std::future::pending().await;
+    }
+    while crate::server::session_active() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    info!("outra conta está na tela: desconectando");
 }

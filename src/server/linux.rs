@@ -23,11 +23,11 @@ use evdev::{EventSummary, KeyCode, RelativeAxisCode};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-use super::{ALL, ClientId, Place, Platform, hubfocus::Hub};
+use super::{ClientId, Place, Platform, hubfocus::Hub};
 use crate::{
     config::ServerConfig,
     keymap,
-    proto::{Msg, Rect},
+    proto::{HubClient, HubLayout, Msg, Rect},
 };
 
 /// O que a captura gera: cada mensagem com o cliente de destino.
@@ -47,6 +47,109 @@ struct Shared {
     tx: mpsc::UnboundedSender<(ClientId, Msg)>,
     /// Segurar os dispositivos (há cliente conectado).
     grab: watch::Sender<bool>,
+    /// Clientes com a janela da disposição aberta (pediram `LayoutWanted`).
+    watchers: Mutex<BTreeSet<ClientId>>,
+    /// A tecla de troca, pelo nome (como no config.toml).
+    switch_key: Mutex<String>,
+    /// Teclados e mouses abertos agora: caminho → (nome, `teclado` ou `mouse`).
+    devices: Mutex<std::collections::BTreeMap<PathBuf, (String, &'static str)>>,
+    /// Os que ficam só aqui (pelo nome).
+    disabled: Mutex<BTreeSet<String>>,
+}
+
+impl Shared {
+    /// A disposição: os conectados onde estão; os pareados fora do ar na posição gravada (ou à
+    /// direita de todos).
+    fn layout(&self) -> HubLayout {
+        let placed = self.hub.lock().unwrap().placed();
+        let fixed = crate::config::Config::load()
+            .map(|c| c.server.posicoes)
+            .unwrap_or_default();
+        let mut clients: Vec<HubClient> = placed
+            .iter()
+            .map(|(name, r)| HubClient {
+                name: name.clone(),
+                connected: true,
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+            })
+            .collect();
+        let peers = crate::config::Peers::load()
+            .map(|p| p.clients)
+            .unwrap_or_default();
+        let mut right = clients
+            .iter()
+            .map(|c| c.x + c.width as i32)
+            .max()
+            .unwrap_or(0);
+        for p in peers {
+            if clients.iter().any(|c| c.name == p.name) {
+                continue;
+            }
+            let (width, height) = p
+                .screen
+                .map_or((1920, 1080), |r| (r.width.max(1), r.height.max(1)));
+            let (x, y) = match fixed.get(&p.name) {
+                Some(&[x, y]) => (x, y),
+                None => {
+                    let x = right;
+                    right += width as i32;
+                    (x, 0)
+                }
+            };
+            clients.push(HubClient {
+                name: p.name,
+                connected: false,
+                x,
+                y,
+                width,
+                height,
+            });
+        }
+        let disabled = self.disabled.lock().unwrap().clone();
+        let mut devices: Vec<crate::proto::HubDevice> = Vec::new();
+        for (name, kind) in self.devices.lock().unwrap().values() {
+            // Dois dispositivos com o mesmo nome (receptor com duas interfaces) contam uma vez.
+            if !devices.iter().any(|d| d.name == *name && d.kind == *kind) {
+                devices.push(crate::proto::HubDevice {
+                    name: name.clone(),
+                    kind: (*kind).to_owned(),
+                    enabled: !disabled.contains(name),
+                });
+            }
+        }
+        // Desligados que não estão ligados agora continuam na lista (para religar).
+        for name in &disabled {
+            if !devices.iter().any(|d| d.name == *name) {
+                devices.push(crate::proto::HubDevice {
+                    name: name.clone(),
+                    kind: "desconectado".to_owned(),
+                    enabled: false,
+                });
+            }
+        }
+        devices.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
+        HubLayout {
+            switch_key: self.switch_key.lock().unwrap().clone(),
+            active: self.hub.lock().unwrap().active_name(),
+            clients,
+            devices,
+        }
+    }
+
+    /// Manda a disposição a quem está com a janela aberta.
+    fn send_layout(&self) {
+        let ids: Vec<ClientId> = self.watchers.lock().unwrap().iter().copied().collect();
+        if ids.is_empty() {
+            return;
+        }
+        let layout = self.layout();
+        for id in ids {
+            let _ = self.tx.send((id, Msg::Layout(layout.clone())));
+        }
+    }
 }
 
 static PAIRING_ANSWERED: AtomicBool = AtomicBool::new(false);
@@ -62,14 +165,22 @@ pub fn start(cfg: &ServerConfig) -> Result<(Arc<dyn Platform>, Events)> {
     crate::files::set_outbox_many(tx.clone());
     crate::screen::set_outbox(tx.clone());
     let shared = Arc::new(Shared {
-        hub: Mutex::new(Hub::new(switch_key)),
+        hub: Mutex::new(Hub::new(
+            switch_key,
+            cfg.ordem.clone(),
+            cfg.posicoes.clone(),
+        )),
         tx,
         grab: watch::Sender::new(false),
+        watchers: Mutex::default(),
+        switch_key: Mutex::new(cfg.switch_key.clone()),
+        devices: Mutex::default(),
+        disabled: Mutex::new(cfg.dispositivos_desligados.iter().cloned().collect()),
     });
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     tokio::spawn(process(shared.clone(), in_rx));
     tokio::spawn(watch_devices(shared.clone(), in_tx));
-    info!(tecla = %cfg.switch_key, "servidor sem tela: teclado e mouse deste computador vão para os clientes");
+    info!(tecla = %cfg.switch_key, ordem = ?cfg.ordem, "servidor sem tela: teclado e mouse deste computador vão para os clientes");
     Ok((Arc::new(LinuxPlatform(shared)), rx))
 }
 
@@ -85,8 +196,13 @@ async fn process(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Input>) {
                 Input::Wheel(dx, dy) => hub.wheel(dx, dy),
             }
         };
+        // O foco mudou de computador: a janela mostra onde está.
+        let moved = out.iter().any(|(_, m)| matches!(m, Msg::Enter { .. }));
         for m in out {
             let _ = shared.tx.send(m);
+        }
+        if moved {
+            shared.send_layout();
         }
     }
 }
@@ -94,41 +210,105 @@ async fn process(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Input>) {
 /// É teclado (tem letras) ou mouse (tem movimento relativo)? O resto (botão de energia, tampa,
 /// tomadas de áudio) fica de fora.
 fn wanted(dev: &evdev::Device) -> bool {
-    let keyboard = dev
-        .supported_keys()
-        .is_some_and(|k| k.contains(KeyCode::KEY_A) && k.contains(KeyCode::KEY_Z));
+    let keyboard = is_keyboard(dev);
     let mouse = dev.supported_relative_axes().is_some_and(|r| {
         r.contains(RelativeAxisCode::REL_X) && r.contains(RelativeAxisCode::REL_Y)
     });
     keyboard || mouse
 }
 
+/// Tem letras (teclado, e não só um mouse com botões).
+fn is_keyboard(dev: &evdev::Device) -> bool {
+    dev.supported_keys()
+        .is_some_and(|k| k.contains(KeyCode::KEY_A) && k.contains(KeyCode::KEY_Z))
+}
+
+/// Os `/dev/input/event*` existentes (só lê a pasta: não abre nada).
+fn event_nodes() -> BTreeSet<PathBuf> {
+    std::fs::read_dir("/dev/input")
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("event"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Acha os dispositivos e abre um leitor para cada um novo.
+///
+/// Só abre os nós que apareceram desde a última olhada, e fora do runtime: abrir um
+/// dispositivo pode levar dezenas de milissegundos (no Dell, abrir todos leva ~0,35 s), e
+/// fazer isso a cada 2 s no runtime travava o envio do teclado e do mouse.
 async fn watch_devices(shared: Arc<Shared>, tx: mpsc::UnboundedSender<Input>) {
     let open: Arc<Mutex<BTreeSet<PathBuf>>> = Arc::default();
+    // Nós já olhados que não são teclado nem mouse (ou sem permissão).
+    let mut skipped: BTreeSet<PathBuf> = BTreeSet::new();
     let mut warned = false;
     loop {
-        let found: Vec<(PathBuf, evdev::Device)> =
-            evdev::enumerate().filter(|(_, d)| wanted(d)).collect();
-        if found.is_empty() && !warned {
-            warn!(
-                "nenhum teclado ou mouse acessível em /dev/input: o usuário está no grupo `input`? (sudo usermod -aG input $USER e entrar de novo)"
-            );
-            warned = true;
-        }
-        for (path, dev) in found {
-            if !open.lock().unwrap().insert(path.clone()) {
-                continue;
-            }
-            let name = dev.name().unwrap_or("?").to_owned();
-            info!(%name, path = %path.display(), "dispositivo de entrada");
-            let (tx, open, grab) = (tx.clone(), open.clone(), shared.grab.subscribe());
-            tokio::spawn(async move {
-                if let Err(err) = read_device(dev, tx, grab).await {
-                    debug!(%name, "dispositivo saiu: {err:#}");
+        let nodes = event_nodes();
+        skipped.retain(|p| nodes.contains(p));
+        let new: Vec<PathBuf> = {
+            let open = open.lock().unwrap();
+            nodes
+                .iter()
+                .filter(|p| !open.contains(*p) && !skipped.contains(*p))
+                .cloned()
+                .collect()
+        };
+        if !new.is_empty() {
+            let checked = new.clone();
+            let found: Vec<(PathBuf, evdev::Device)> = tokio::task::spawn_blocking(move || {
+                checked
+                    .into_iter()
+                    .filter_map(|p| evdev::Device::open(&p).ok().map(|d| (p, d)))
+                    .filter(|(_, d)| wanted(d))
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+            for p in &new {
+                if !found.iter().any(|(f, _)| f == p) {
+                    skipped.insert(p.clone());
                 }
-                open.lock().unwrap().remove(&path);
-            });
+            }
+            if found.is_empty() && open.lock().unwrap().is_empty() && !warned {
+                warn!(
+                    "nenhum teclado ou mouse acessível em /dev/input: o usuário está no grupo `input`? (sudo usermod -aG input $USER e entrar de novo)"
+                );
+                warned = true;
+            }
+            for (path, dev) in found {
+                if !open.lock().unwrap().insert(path.clone()) {
+                    continue;
+                }
+                let name = dev.name().unwrap_or("?").to_owned();
+                let kind = if is_keyboard(&dev) {
+                    "teclado"
+                } else {
+                    "mouse"
+                };
+                info!(%name, kind, path = %path.display(), "dispositivo de entrada");
+                shared
+                    .devices
+                    .lock()
+                    .unwrap()
+                    .insert(path.clone(), (name.clone(), kind));
+                shared.send_layout();
+                let (tx, open, shared) = (tx.clone(), open.clone(), shared.clone());
+                tokio::spawn(async move {
+                    if let Err(err) = read_device(dev, &name, tx, &shared).await {
+                        debug!(%name, "dispositivo saiu: {err:#}");
+                    }
+                    open.lock().unwrap().remove(&path);
+                    shared.devices.lock().unwrap().remove(&path);
+                    shared.send_layout();
+                });
+            }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -136,17 +316,20 @@ async fn watch_devices(shared: Arc<Shared>, tx: mpsc::UnboundedSender<Input>) {
 
 async fn read_device(
     dev: evdev::Device,
+    name: &str,
     tx: mpsc::UnboundedSender<Input>,
-    mut grab: watch::Receiver<bool>,
+    shared: &Shared,
 ) -> Result<()> {
+    let mut grab = shared.grab.subscribe();
     let mut stream = dev.into_event_stream()?;
     let mut grabbed = false;
     let (mut dx, mut dy) = (0f64, 0f64);
     let (mut wx, mut wy) = (0i32, 0i32);
     let mut hi_res = false;
     loop {
-        // Segura enquanto houver cliente; solta quando não houver.
-        let want = *grab.borrow_and_update();
+        // Segura enquanto houver cliente; solta quando não houver ou se ele ficar só aqui.
+        let enabled = !shared.disabled.lock().unwrap().contains(name);
+        let want = *grab.borrow_and_update() && enabled;
         if want != grabbed {
             let r = if want {
                 stream.device_mut().grab()
@@ -165,6 +348,9 @@ async fn read_device(
                 continue;
             }
         };
+        if !enabled {
+            continue; // fica só neste computador
+        }
         match ev.destructure() {
             EventSummary::Key(_, code, value) => {
                 let code = code.code() as u32;
@@ -211,10 +397,10 @@ async fn read_device(
 struct LinuxPlatform(Arc<Shared>);
 
 impl Platform for LinuxPlatform {
-    fn set_client(&self, id: ClientId, client: Option<(Rect, Place)>) {
+    fn set_client(&self, id: ClientId, name: &str, client: Option<(Rect, Place)>) {
         let (out, any) = {
             let mut hub = self.0.hub.lock().unwrap();
-            let out = hub.set_client(id, client.map(|(r, _)| r));
+            let out = hub.set_client(id, client.map(|(r, _)| (name, r)));
             (out, hub.has_clients())
         };
         for m in out {
@@ -230,11 +416,70 @@ impl Platform for LinuxPlatform {
         } else {
             info!("nenhum cliente: teclado e mouse soltos para este computador");
         }
+        if client.is_none() {
+            self.0.watchers.lock().unwrap().remove(&id);
+        }
+        self.0.send_layout();
     }
 
-    /// Texto copiado num cliente: vai para todos (quem copiou ignora o próprio texto).
-    fn set_clipboard(&self, text: String) {
-        let _ = self.0.tx.send((ALL, Msg::Clipboard { text }));
+    fn want_layout(&self, id: ClientId) {
+        self.0.watchers.lock().unwrap().insert(id);
+        let _ = self.0.tx.send((id, Msg::Layout(self.0.layout())));
+    }
+
+    /// Disposição nova vinda da janela de um cliente: grava e vale na hora.
+    fn set_layout(&self, layout: HubLayout) {
+        let key = match keymap::switch_key(&layout.switch_key) {
+            Some(k) => k,
+            None => {
+                warn!(tecla = %layout.switch_key, "tecla de troca desconhecida: ignorada");
+                self.0.send_layout();
+                return;
+            }
+        };
+        // Começa em (0, 0): o canto de cima à esquerda de todos.
+        let min_x = layout.clients.iter().map(|c| c.x).min().unwrap_or(0);
+        let min_y = layout.clients.iter().map(|c| c.y).min().unwrap_or(0);
+        let posicoes: std::collections::BTreeMap<String, [i32; 2]> = layout
+            .clients
+            .iter()
+            .map(|c| (c.name.clone(), [c.x - min_x, c.y - min_y]))
+            .collect();
+        let disabled: BTreeSet<String> = layout
+            .devices
+            .iter()
+            .filter(|d| !d.enabled)
+            .map(|d| d.name.clone())
+            .collect();
+        crate::config::update(|c| {
+            c.server.posicoes = posicoes.clone();
+            c.server.switch_key = layout.switch_key.clone();
+            c.server.dispositivos_desligados = disabled.iter().cloned().collect();
+        });
+        if *self.0.disabled.lock().unwrap() != disabled {
+            info!(?disabled, "dispositivos que ficam só aqui");
+            *self.0.disabled.lock().unwrap() = disabled;
+            // Acorda os leitores para segurar ou soltar.
+            self.0.grab.send_modify(|_| {});
+        }
+        {
+            let mut hub = self.0.hub.lock().unwrap();
+            hub.set_positions(posicoes.clone());
+            hub.set_switch_key(key);
+        }
+        *self.0.switch_key.lock().unwrap() = layout.switch_key.clone();
+        info!(?posicoes, tecla = %layout.switch_key, "disposição gravada");
+        self.0.send_layout();
+    }
+
+    /// Texto copiado num cliente: vai para os outros. Para quem copiou não volta: ele
+    /// regravaria o próprio clipboard só com o texto, e a cópia perderia a formatação (HTML,
+    /// imagem) que tinha.
+    fn set_clipboard(&self, from: ClientId, text: String) {
+        let ids = self.0.hub.lock().unwrap().ids();
+        for id in ids.into_iter().filter(|&id| id != from) {
+            let _ = self.0.tx.send((id, Msg::Clipboard { text: text.clone() }));
+        }
     }
 
     /// Sem janela: espera a resposta pelo `crab parear` (ou desiste no fim do prazo).

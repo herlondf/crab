@@ -50,6 +50,18 @@ pub struct ServerConfig {
     /// Onde escutar: `auto` (placa da rede local), um IP ou o nome de uma placa.
     pub bind: String,
     pub port: u16,
+    /// Servidor sem tela (Linux): os clientes da esquerda para a direita, pelo nome
+    /// (`crab ordem`). Os que não estão aqui ficam depois, na ordem em que conectaram.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ordem: Vec<String>,
+    /// Servidor sem tela: onde fica cada cliente (canto de cima à esquerda, em pixels, na área
+    /// de todos), pelo nome. Gravado pela janela de um cliente; quem não está aqui segue a
+    /// `ordem`, à direita dos outros.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub posicoes: std::collections::BTreeMap<String, [i32; 2]>,
+    /// Servidor sem tela: teclados e mouses (pelo nome) que ficam só nele, fora do Crab.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dispositivos_desligados: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -60,6 +72,9 @@ impl Default for ServerConfig {
             switch_key: "ScrollLock".into(),
             bind: "auto".into(),
             port: proto::PORT,
+            ordem: Vec::new(),
+            posicoes: Default::default(),
+            dispositivos_desligados: Vec::new(),
         }
     }
 }
