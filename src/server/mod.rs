@@ -76,6 +76,10 @@ pub trait Platform: Send + Sync + 'static {
     /// Texto do clipboard que veio do cliente.
     /// Texto copiado no cliente `from`.
     fn set_clipboard(&self, from: ClientId, text: String);
+    /// O cliente quer ver a disposição (servidor sem tela; os outros não têm).
+    fn want_layout(&self, _id: ClientId) {}
+    /// Disposição nova vinda de um cliente (servidor sem tela).
+    fn set_layout(&self, _layout: crate::proto::HubLayout) {}
     /// Pergunta ao usuário se aceita o pareamento. Pode bloquear.
     fn confirm_pairing(&self, name: &str, code: &str) -> bool;
     /// A janela respondeu ao pareamento: fecha a pergunta de [`Self::confirm_pairing`].
@@ -502,7 +506,15 @@ impl Server {
                 .find(|(_, c)| c.fingerprint == fingerprint)
                 .map(|(&id, c)| (id, c.name.clone()))
                 .context("conexão de áudio de um computador sem sessão")?;
-            let audio = crate::audio::server::register(id, &name)?;
+            let audio = match crate::audio::server::register(id, &name) {
+                Ok(a) => a,
+                Err(err) => {
+                    // O cliente para de tentar nesta sessão (os antigos tentam de novo).
+                    let _ = proto::write_msg(&mut tls, &Msg::AudioUnavailable).await;
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut tls).await;
+                    return Err(err);
+                }
+            };
             let mut mic = audio.mic.resubscribe();
             info!(%peer_addr, %name, "conexão de áudio aberta");
             let (mut rd, mut wr) = tokio::io::split(tls);
@@ -865,6 +877,11 @@ impl Server {
                                     self.control.net.record(sent.elapsed());
                                 }
                             }
+                            Some(Ok(Some(Msg::LayoutWanted))) => self.platform.want_layout(id),
+                            Some(Ok(Some(Msg::SetLayout(layout)))) => {
+                                info!(%peer, "disposição nova vinda do cliente");
+                                self.platform.set_layout(layout);
+                            }
                             Some(Ok(Some(other))) => debug!(?other, "mensagem ignorada"),
                             Some(Ok(None)) | None => return Ok(()),
                             Some(Err(err)) => return Err(err),
@@ -992,6 +1009,9 @@ impl crate::service::Backend for Control {
             update_available: crate::update::state().available,
             update_status: crate::update::state().status,
             update_note: crate::update::state().note,
+            server_layout: None,
+            focus_here: None,
+            server_audio: None,
         }
     }
 
@@ -1065,7 +1085,10 @@ impl crate::service::Backend for Control {
                     Err(err) => warn!("não deu para gravar: {err:#}"),
                 }
             }
-            Cmd::SetShareScreen(_) | Cmd::WatchScreen | Cmd::SetShareAudio(_) => {}
+            Cmd::SetShareScreen(_)
+            | Cmd::WatchScreen
+            | Cmd::SetShareAudio(_)
+            | Cmd::SetServerLayout(_) => {}
         }
     }
 }

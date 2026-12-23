@@ -196,6 +196,8 @@ struct App {
     log_filter: String,
     /// Computador sendo arrastado no editor de disposição (impressão digital e posição).
     dragging: Option<Drag>,
+    /// Servidor sem tela: o computador sendo arrastado (nome e posição na área, em pixels).
+    hub_drag: Option<(String, (f32, f32))>,
     confirm_quit: bool,
     /// Windows: quando o ícone foi posto na janela (é reposto de tempos em tempos).
     #[cfg(windows)]
@@ -253,6 +255,7 @@ impl App {
             server_edit: None,
             log_filter: String::new(),
             dragging: None,
+            hub_drag: None,
             confirm_quit: false,
             #[cfg(windows)]
             icon_set: None,
@@ -339,18 +342,23 @@ impl App {
             );
             ui.vertical(|ui| {
                 ui.label(RichText::new("Crab").size(22.0).strong());
-                let sub = match state {
-                    Some(s) => format!(
-                        "Este computador: {} · {}",
-                        s.name,
-                        match s.role {
-                            Role::Server => "servidor (o teclado e o mouse ficam aqui)",
-                            Role::Client => "cliente (usa o teclado e o mouse do servidor)",
-                        }
-                    ),
-                    None => "Um teclado e um mouse para vários computadores".into(),
-                };
-                ui.label(RichText::new(sub).weak());
+                match state {
+                    Some(s) => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("Este computador: {}", s.name)).weak());
+                            let (mode, tip) = mode_badge(s);
+                            badge(ui, &mode, RED_LIGHT).on_hover_text(tip);
+                            if let Some((text, color, tip)) = focus_badge(s) {
+                                badge(ui, &text, color).on_hover_text(tip);
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("Um teclado e um mouse para vários computadores").weak(),
+                        );
+                    }
+                }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(s) = state {
@@ -621,6 +629,14 @@ impl App {
                     }
                 });
             });
+            if matches!(s.status, Status::Connected { .. }) {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (name, on, tip) in resources(s) {
+                        badge(ui, name, if on { GREEN } else { GRAY }).on_hover_text(tip);
+                    }
+                });
+            }
             ui.add_space(6.0);
             let auto = s.address == "auto";
             ui.horizontal(|ui| {
@@ -668,6 +684,71 @@ impl App {
                 });
             }
         });
+
+        if let Some(layout) = &s.server_layout {
+            let layout = layout.clone();
+            section(ui, "Computadores do servidor", |ui| {
+                ui.label(
+                    RichText::new(
+                        "Arraste para onde cada computador fica. O cursor passa de um para outro onde eles se encostam.",
+                    )
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                if let Some(new) = self.hub_editor(ui, &layout) {
+                    self.send(Cmd::SetServerLayout(new));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Tecla de troca");
+                    let mut key = layout.switch_key.clone();
+                    egui::ComboBox::from_id_salt("tecla-servidor")
+                        .selected_text(&key)
+                        .show_ui(ui, |ui| {
+                            for k in KEYS {
+                                ui.selectable_value(&mut key, k.to_owned(), k);
+                            }
+                        });
+                    if key != layout.switch_key {
+                        let mut new = layout.clone();
+                        new.switch_key = key;
+                        self.send(Cmd::SetServerLayout(new));
+                    }
+                    ui.label(RichText::new("passa de um computador para o outro").weak());
+                });
+            });
+            section(ui, "Dispositivos do servidor", |ui| {
+                ui.label(
+                    RichText::new("Desmarcado, o dispositivo fica só no servidor (fora do Crab).")
+                        .weak(),
+                );
+                ui.add_space(4.0);
+                if layout.devices.is_empty() {
+                    ui.label(RichText::new("Nenhum teclado ou mouse ligado no servidor.").weak());
+                }
+                for (i, d) in layout.devices.iter().enumerate() {
+                    let mut on = d.enabled;
+                    let text = format!("{}  ({})", d.name, d.kind);
+                    if ui.checkbox(&mut on, text).changed() {
+                        let mut new = layout.clone();
+                        new.devices[i].enabled = on;
+                        self.send(Cmd::SetServerLayout(new));
+                    }
+                }
+                let present = |k: &str| layout.devices.iter().any(|d| d.kind == k);
+                let on = |k: &str| layout.devices.iter().any(|d| d.kind == k && d.enabled);
+                for (k, what) in [("teclado", "teclado"), ("mouse", "mouse")] {
+                    if present(k) && !on(k) {
+                        ui.label(
+                            RichText::new(format!(
+                                "Nenhum {what} vai para os computadores: use o próprio {what} de cada um."
+                            ))
+                            .color(AMBER),
+                        );
+                    }
+                }
+            });
+        }
 
         section(ui, "Servidor pareado", |ui| {
             if s.peers.is_empty() {
@@ -1171,6 +1252,156 @@ impl App {
     /// A disposição: o Windows no meio e cada computador pareado encostado no trecho da borda
     /// dele, tudo na proporção das telas. Arrastar o corpo muda o lado e a posição; puxar uma
     /// ponta muda até onde ele vai. Devolve (impressão digital, novo lugar).
+    /// Servidor sem tela: os computadores na área de todos, como os monitores nas
+    /// configurações de tela. Devolve a disposição nova quando um é solto num lugar novo.
+    fn hub_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        layout: &crate::proto::HubLayout,
+    ) -> Option<crate::proto::HubLayout> {
+        let width = ui.available_width();
+        let (resp, painter) = ui.allocate_painter(Vec2::new(width, 240.0), Sense::hover());
+        let canvas = resp.rect;
+        painter.rect_filled(
+            canvas,
+            CornerRadius::same(10),
+            ui.visuals().extreme_bg_color,
+        );
+        if layout.clients.is_empty() {
+            painter.text(
+                canvas.center(),
+                Align2::CENTER_CENTER,
+                "Nenhum computador pareado",
+                FontId::proportional(14.0),
+                GRAY,
+            );
+            return None;
+        }
+        // A escala vem da posição gravada (não muda enquanto arrasta).
+        let min_x = layout.clients.iter().map(|c| c.x).min().unwrap_or(0) as f32;
+        let min_y = layout.clients.iter().map(|c| c.y).min().unwrap_or(0) as f32;
+        let max_x = layout
+            .clients
+            .iter()
+            .map(|c| c.x + c.width as i32)
+            .max()
+            .unwrap_or(1) as f32;
+        let max_y = layout
+            .clients
+            .iter()
+            .map(|c| c.y + c.height as i32)
+            .max()
+            .unwrap_or(1) as f32;
+        // Folga em volta para dar onde soltar.
+        let (span_w, span_h) = ((max_x - min_x).max(1.0), (max_y - min_y).max(1.0));
+        let inner = canvas.shrink(16.0);
+        let k = (inner.width() / (span_w * 1.6)).min(inner.height() / (span_h * 1.4));
+        let origin = Pos2::new(
+            inner.center().x - span_w * k / 2.0 - min_x * k,
+            inner.center().y - span_h * k / 2.0 - min_y * k,
+        );
+        let to_screen = |x: f32, y: f32, w: u32, h: u32| {
+            ERect::from_min_size(
+                Pos2::new(origin.x + x * k, origin.y + y * k),
+                Vec2::new(w as f32 * k, h as f32 * k),
+            )
+        };
+
+        let mut result = None;
+        for c in &layout.clients {
+            // Onde está (o arrastado, onde o mouse está).
+            let (x, y) = match &self.hub_drag {
+                Some((n, p)) if *n == c.name => *p,
+                _ => (c.x as f32, c.y as f32),
+            };
+            let r = to_screen(x, y, c.width, c.height).shrink(1.5);
+            let id = ui.scope_id().with(("hub", &c.name));
+            let resp = ui.interact(r, id, Sense::drag());
+            if resp.drag_started() {
+                self.hub_drag = Some((c.name.clone(), (c.x as f32, c.y as f32)));
+            }
+            if resp.dragged()
+                && let Some((n, p)) = &mut self.hub_drag
+                && *n == c.name
+            {
+                let d = resp.drag_delta();
+                p.0 += d.x / k;
+                p.1 += d.y / k;
+            }
+            if resp.drag_stopped()
+                && let Some((n, p)) = self.hub_drag.take()
+                && n == c.name
+            {
+                let mut new = layout.clone();
+                let (nx, ny) = hub_snap(&new, &n, p);
+                if let Some(me) = new.clients.iter_mut().find(|m| m.name == n)
+                    && (me.x, me.y) != (nx, ny)
+                {
+                    me.x = nx;
+                    me.y = ny;
+                    result = Some(new);
+                }
+            }
+            let color = if c.connected { GREEN } else { GRAY };
+            let dragging = matches!(&self.hub_drag, Some((n, _)) if *n == c.name);
+            let active = layout.active.as_deref() == Some(c.name.as_str());
+            painter.rect(
+                r,
+                CornerRadius::same(6),
+                color.gamma_multiply(if dragging || active { 0.38 } else { 0.18 }),
+                Stroke::new(
+                    if active {
+                        3.0
+                    } else if resp.hovered() || dragging {
+                        2.0
+                    } else {
+                        1.0
+                    },
+                    if active { RED_LIGHT } else { color },
+                ),
+                StrokeKind::Inside,
+            );
+            let sub = if active {
+                "teclado e mouse aqui".to_owned()
+            } else if c.connected {
+                format!("{} × {}", c.width, c.height)
+            } else {
+                "desconectado".to_owned()
+            };
+            screen_label(&painter, r, &c.name, &sub, ui.visuals().text_color());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
+        // Avisos: quem não encosta em ninguém fica sem caminho para o cursor.
+        if self.hub_drag.is_none() && layout.clients.len() > 1 {
+            let alone: Vec<&str> = layout
+                .clients
+                .iter()
+                .filter(|c| {
+                    !layout
+                        .clients
+                        .iter()
+                        .any(|o| o.name != c.name && touching(c, o))
+                })
+                .map(|c| c.name.as_str())
+                .collect();
+            if !alone.is_empty() {
+                painter.text(
+                    canvas.left_bottom() + Vec2::new(10.0, -8.0),
+                    Align2::LEFT_BOTTOM,
+                    format!(
+                        "{} não encosta em nenhum: só a tecla de troca chega lá",
+                        alone.join(", ")
+                    ),
+                    FontId::proportional(12.0),
+                    AMBER,
+                );
+            }
+        }
+        result
+    }
+
     fn layout_editor(&mut self, ui: &mut egui::Ui, s: &State) -> Option<(String, Place)> {
         let width = ui.available_width();
         let (canvas, painter) = ui.allocate_painter(Vec2::new(width, 300.0), Sense::hover());
@@ -1716,4 +1947,162 @@ fn start_service() {
                 .spawn();
         }
     }
+}
+
+/// Dois computadores se encostam (lado com lado, com algum trecho em comum)?
+fn touching(a: &crate::proto::HubClient, b: &crate::proto::HubClient) -> bool {
+    let (ax1, ay1) = (a.x + a.width as i32, a.y + a.height as i32);
+    let (bx1, by1) = (b.x + b.width as i32, b.y + b.height as i32);
+    let overlap_y = a.y < by1 && b.y < ay1;
+    let overlap_x = a.x < bx1 && b.x < ax1;
+    (overlap_y && (ax1 == b.x || bx1 == a.x)) || (overlap_x && (ay1 == b.y || by1 == a.y))
+}
+
+/// Onde o computador `name` fica ao ser solto em `p`: encostado no vizinho mais perto (sem
+/// sobrepor ninguém), com a borda alinhada à do vizinho quando está perto dela.
+fn hub_snap(layout: &crate::proto::HubLayout, name: &str, p: (f32, f32)) -> (i32, i32) {
+    let Some(me) = layout.clients.iter().find(|c| c.name == name) else {
+        return (p.0 as i32, p.1 as i32);
+    };
+    let (w, h) = (me.width as f32, me.height as f32);
+    let others: Vec<&crate::proto::HubClient> =
+        layout.clients.iter().filter(|c| c.name != name).collect();
+    if others.is_empty() {
+        return (0, 0);
+    }
+    let overlaps = |x: f32, y: f32| {
+        others.iter().any(|o| {
+            let (ox, oy) = (o.x as f32, o.y as f32);
+            x < ox + o.width as f32 && ox < x + w && y < oy + o.height as f32 && oy < y + h
+        })
+    };
+    // Perto de uma borda do vizinho (8% do menor dos dois): gruda nela.
+    let near = |v: f32, targets: [f32; 2], size: f32| {
+        targets
+            .into_iter()
+            .find(|t| (v - t).abs() < size * 0.08)
+            .unwrap_or(v)
+    };
+    let mut best: Option<((f32, f32), f32)> = None;
+    for o in &others {
+        let (ox, oy) = (o.x as f32, o.y as f32);
+        let (ow, oh) = (o.width as f32, o.height as f32);
+        // Na altura (ou coluna) do mouse, mas com algum trecho em comum com o vizinho.
+        let y = near(
+            p.1.clamp(oy - h + 1.0, oy + oh - 1.0),
+            [oy, oy + oh - h],
+            h.min(oh),
+        );
+        let x = near(
+            p.0.clamp(ox - w + 1.0, ox + ow - 1.0),
+            [ox, ox + ow - w],
+            w.min(ow),
+        );
+        let cands = [
+            (ox + ow, y), // à direita
+            (ox - w, y),  // à esquerda
+            (x, oy + oh), // embaixo
+            (x, oy - h),  // em cima
+        ];
+        for c in cands {
+            if overlaps(c.0, c.1) {
+                continue;
+            }
+            let d = (c.0 - p.0).hypot(c.1 - p.1);
+            if best.is_none_or(|(_, b)| d < b) {
+                best = Some((c, d));
+            }
+        }
+    }
+    best.map_or((p.0.round() as i32, p.1.round() as i32), |((x, y), _)| {
+        (x.round() as i32, y.round() as i32)
+    })
+}
+
+/// Um selo: texto pequeno numa pílula colorida.
+fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.18))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.7)))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(7, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(12.0).color(color));
+        })
+        .response
+}
+
+/// Como este computador está funcionando (o selo do topo) e a explicação.
+fn mode_badge(s: &State) -> (String, &'static str) {
+    let server = s.peers.first().map(|p| p.name.as_str());
+    match (s.role, &s.server_layout, server) {
+        (Role::Server, _, _) => (
+            "Servidor".into(),
+            "O teclado e o mouse ligados neste computador vão para os outros.",
+        ),
+        (Role::Client, Some(_), Some(name)) => (
+            format!("Cliente · servidor sem tela: {name}"),
+            "O teclado e o mouse ficam no servidor, um computador só para eles; este computador recebe.",
+        ),
+        (Role::Client, _, Some(name)) => (
+            format!("Cliente · servidor: {name}"),
+            "Este computador usa o teclado e o mouse do servidor.",
+        ),
+        (Role::Client, _, None) => (
+            "Cliente · sem servidor pareado".into(),
+            "Na primeira conexão, confira o código aqui e no servidor.",
+        ),
+    }
+}
+
+/// Onde estão o teclado e o mouse agora (só cliente conectado).
+fn focus_badge(s: &State) -> Option<(String, Color32, &'static str)> {
+    match s.focus_here? {
+        true => Some((
+            "Teclado e mouse aqui".into(),
+            GREEN,
+            "O que você digita no teclado do servidor vai para este computador.",
+        )),
+        false => {
+            let other = s.server_layout.as_ref().and_then(|l| l.active.clone());
+            let text = match other {
+                Some(n) => format!("Teclado e mouse no {n}"),
+                None => "Teclado e mouse em outro computador".into(),
+            };
+            Some((
+                text,
+                GRAY,
+                "Leve o cursor até a borda ou aperte a tecla de troca para trazer para cá.",
+            ))
+        }
+    }
+}
+
+/// Os recursos da conexão do cliente: nome, funcionando e a explicação.
+fn resources(s: &State) -> Vec<(&'static str, bool, String)> {
+    let files = s.files.as_ref().is_some_and(|f| f.available);
+    let audio = s.share_audio.as_ref();
+    let (audio_on, audio_tip) = match (s.server_audio, audio) {
+        (Some(false), _) => (false, "O servidor não tem som nem microfone.".to_owned()),
+        (_, Some(a)) if a.on && a.ready => (true, "O som e o microfone do servidor.".to_owned()),
+        (_, Some(a)) if a.on => (
+            false,
+            "Ligado nas preferências, mas falta o PipeWire ou o GStreamer aqui.".to_owned(),
+        ),
+        _ => (false, "Desligado nas preferências.".to_owned()),
+    };
+    vec![
+        ("Teclado e mouse", true, "Chegam do servidor.".to_owned()),
+        ("Clipboard", true, "O texto copiado vai e vem.".to_owned()),
+        (
+            "Arquivos",
+            files,
+            if files {
+                "Copiar e colar arquivos entre os computadores.".to_owned()
+            } else {
+                "O servidor não recebe arquivos.".to_owned()
+            },
+        ),
+        ("Som", audio_on, audio_tip),
+    ]
 }

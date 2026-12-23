@@ -1,12 +1,14 @@
 //! Foco do servidor sem tela (concentrador): o teclado e o mouse ligados nele vão sempre para
 //! algum cliente.
 //!
-//! Os clientes ficam lado a lado, da esquerda para a direita na ordem de `[server] ordem` (os
-//! nomes; `crab ordem`), e os que não estão nela depois, na ordem em que conectaram: o cursor
-//! sai pela borda direita
-//! de um e entra pela esquerda do próximo (e o contrário), na mesma altura relativa. A tecla de
-//! troca passa para o próximo (e do último volta ao primeiro). O mouse chega em movimento
-//! relativo (direto do dispositivo), com uma aceleração leve.
+//! Os clientes ficam numa área só, como os monitores nas configurações de tela do sistema:
+//! cada um com o canto de cima à esquerda numa posição (gravada pela janela de um cliente, em
+//! `[server] posicoes`). Quem não tem posição vai à direita dos outros, na `[server] ordem` (os
+//! nomes; `crab ordem`) e depois na ordem em que conectou. O cursor passa de um para outro onde
+//! as telas se encostam, na mesma posição da área (como entre dois monitores); onde não
+//! encostam, a borda é parede. A tecla de troca passa para o próximo (da esquerda para a
+//! direita; do último volta ao primeiro). O mouse chega em movimento relativo (direto do
+//! dispositivo), com uma aceleração leve.
 //!
 //! Como na [`super::focus::Focus`], cada tecla e botão lembra para quem foi: o soltar vai para
 //! o mesmo cliente mesmo se o foco trocar no meio (os outros já soltaram tudo no `Leave`).
@@ -22,18 +24,37 @@ const SPEED: f64 = 1.0;
 const ACCEL: f64 = 0.08;
 const MAX_GAIN: f64 = 3.5;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Slot {
     id: ClientId,
+    name: String,
+    /// As telas do cliente, nas coordenadas dele.
     screen: Rect,
     /// Posição na ordem configurada (`usize::MAX`: fora dela, vai para o fim).
     rank: usize,
+    /// Canto de cima à esquerda na área de todos.
+    at: (i32, i32),
+}
+
+impl Slot {
+    /// O retângulo do cliente na área de todos.
+    fn area(&self) -> Rect {
+        Rect {
+            x: self.at.0,
+            y: self.at.1,
+            width: self.screen.width,
+            height: self.screen.height,
+        }
+    }
 }
 
 pub struct Hub {
     switch_key: u32,
-    /// Nomes dos clientes, da esquerda para a direita.
+    /// Nomes dos clientes, da esquerda para a direita (para quem não tem posição).
     order: Vec<String>,
+    /// Posições gravadas, pelo nome.
+    fixed: BTreeMap<String, [i32; 2]>,
+    /// Pela ordem (`rank`) e, entre iguais, pela chegada.
     clients: Vec<Slot>,
     active: Option<ClientId>,
     cursor: (f64, f64),
@@ -44,11 +65,16 @@ pub struct Hub {
 /// Mensagens para os clientes, cada uma com o destino.
 pub type Out = Vec<(ClientId, Msg)>;
 
+fn contains(r: Rect, x: f64, y: f64) -> bool {
+    x >= r.x as f64 && x < r.right() as f64 && y >= r.y as f64 && y < r.bottom() as f64
+}
+
 impl Hub {
-    pub fn new(switch_key: u32, order: Vec<String>) -> Self {
+    pub fn new(switch_key: u32, order: Vec<String>, fixed: BTreeMap<String, [i32; 2]>) -> Self {
         Self {
             switch_key,
             order,
+            fixed,
             clients: Vec::new(),
             active: None,
             cursor: (0.0, 0.0),
@@ -62,6 +88,13 @@ impl Hub {
         self.active
     }
 
+    /// O nome do cliente com o foco.
+    pub fn active_name(&self) -> Option<String> {
+        self.active
+            .and_then(|a| self.slot(a))
+            .map(|s| s.name.clone())
+    }
+
     /// Os clientes conectados.
     pub fn ids(&self) -> Vec<ClientId> {
         self.clients.iter().map(|c| c.id).collect()
@@ -71,16 +104,53 @@ impl Hub {
         !self.clients.is_empty()
     }
 
-    fn slot(&self, id: ClientId) -> Option<Slot> {
-        self.clients.iter().find(|s| s.id == id).copied()
+    /// Os clientes conectados e onde estão na área (nome, retângulo).
+    pub fn placed(&self) -> Vec<(String, Rect)> {
+        self.clients
+            .iter()
+            .map(|s| (s.name.clone(), s.area()))
+            .collect()
+    }
+
+    pub fn set_switch_key(&mut self, key: u32) {
+        self.switch_key = key;
+    }
+
+    /// Posições novas (da janela de um cliente).
+    pub fn set_positions(&mut self, fixed: BTreeMap<String, [i32; 2]>) {
+        self.fixed = fixed;
+        self.relayout();
+    }
+
+    /// Recalcula onde cada cliente fica: os com posição gravada nela; os outros à direita.
+    fn relayout(&mut self) {
+        let mut right: Option<i32> = None;
+        for s in &mut self.clients {
+            if let Some(&[x, y]) = self.fixed.get(&s.name) {
+                s.at = (x, y);
+                let r = x + s.screen.width as i32;
+                right = Some(right.map_or(r, |old| old.max(r)));
+            }
+        }
+        let mut x = right.unwrap_or(0);
+        for s in &mut self.clients {
+            if !self.fixed.contains_key(&s.name) {
+                s.at = (x, 0);
+                x += s.screen.width as i32;
+            }
+        }
+    }
+
+    fn slot(&self, id: ClientId) -> Option<&Slot> {
+        self.clients.iter().find(|s| s.id == id)
     }
 
     fn index(&self, id: ClientId) -> Option<usize> {
         self.clients.iter().position(|s| s.id == id)
     }
 
-    /// Um cliente conectou (`Some`, com a tela) ou saiu (`None`). O primeiro a chegar ganha o
-    /// foco; se o do foco sai, o foco vai para outro.
+    /// Um cliente conectou (`Some`, com o nome e a tela) ou saiu (`None`). O primeiro a chegar
+    /// ganha o foco; se o do foco sai, o foco vai para outro.
     pub fn set_client(&mut self, id: ClientId, client: Option<(&str, Rect)>) -> Out {
         match client {
             Some((name, screen)) => {
@@ -94,9 +164,19 @@ impl Hub {
                             .unwrap_or(usize::MAX);
                         // Depois dos de posição menor ou igual: entre iguais, quem chegou antes.
                         let at = self.clients.partition_point(|s| s.rank <= rank);
-                        self.clients.insert(at, Slot { id, screen, rank });
+                        self.clients.insert(
+                            at,
+                            Slot {
+                                id,
+                                name: name.to_owned(),
+                                screen,
+                                rank,
+                                at: (0, 0),
+                            },
+                        );
                     }
                 }
+                self.relayout();
                 if self.active.is_none() {
                     return self.enter_center(id);
                 }
@@ -104,6 +184,7 @@ impl Hub {
             }
             None => {
                 self.clients.retain(|s| s.id != id);
+                self.relayout();
                 self.keys.retain(|_, c| *c != id);
                 self.buttons.retain(|_, c| *c != id);
                 if self.active == Some(id) {
@@ -151,11 +232,14 @@ impl Hub {
         let pressed = value == 1;
         if code == self.switch_key {
             if pressed && self.clients.len() > 1 {
+                // Da esquerda para a direita (e de cima para baixo).
+                let mut seq: Vec<&Slot> = self.clients.iter().collect();
+                seq.sort_by_key(|s| (s.at.0, s.at.1));
                 let next = self
                     .active
-                    .and_then(|a| self.index(a))
-                    .map_or(0, |i| (i + 1) % self.clients.len());
-                let id = self.clients[next].id;
+                    .and_then(|a| seq.iter().position(|s| s.id == a))
+                    .map_or(0, |i| (i + 1) % seq.len());
+                let id = seq[next].id;
                 return self.enter_center(id);
             }
             return Vec::new();
@@ -213,30 +297,39 @@ impl Hub {
         };
         let speed = dx.hypot(dy);
         let gain = (SPEED * (1.0 + ACCEL * (speed - 2.0).max(0.0))).min(MAX_GAIN);
-        let c = self.clients[i].screen;
+        let me = &self.clients[i];
+        let c = me.screen;
         let nx = self.cursor.0 + dx * gain;
-        let ny = (self.cursor.1 + dy * gain).clamp(c.y as f64, (c.bottom() - 1) as f64);
+        let ny = self.cursor.1 + dy * gain;
         // Arrastando algo: não troca de computador.
         let dragging = self.buttons.values().any(|&c| c == active);
-        let fy = |y: f64, r: Rect| ((y - r.y as f64) / r.height.max(1) as f64).clamp(0.0, 1.0);
-        if nx >= c.right() as f64 && !dragging && i + 1 < self.clients.len() {
-            let n = self.clients[i + 1].screen;
-            let id = self.clients[i + 1].id;
-            let y = n.y as f64 + fy(ny, c) * n.height as f64;
-            return self.enter(id, n.x as f64 + 1.0, y);
-        }
-        if nx < c.x as f64 && !dragging && i > 0 {
-            let p = self.clients[i - 1].screen;
-            let id = self.clients[i - 1].id;
-            let y = p.y as f64 + fy(ny, c) * p.height as f64;
-            return self.enter(id, p.right() as f64 - 2.0, y);
+        if !contains(c, nx, ny) && !dragging {
+            // O mesmo ponto na área de todos: caiu na tela de outro?
+            let gx = me.at.0 as f64 + (nx - c.x as f64);
+            let gy = me.at.1 as f64 + (ny - c.y as f64);
+            let found = self
+                .clients
+                .iter()
+                .find(|s| s.id != active && contains(s.area(), gx, gy))
+                .map(|s| {
+                    let t = s.screen;
+                    let x =
+                        (t.x as f64 + gx - s.at.0 as f64).clamp(t.x as f64, (t.right() - 1) as f64);
+                    let y = (t.y as f64 + gy - s.at.1 as f64)
+                        .clamp(t.y as f64, (t.bottom() - 1) as f64);
+                    (s.id, x, y)
+                });
+            if let Some((id, x, y)) = found {
+                return self.enter(id, x, y);
+            }
         }
         let x = nx.clamp(c.x as f64, (c.right() - 1) as f64);
-        if (x, ny) == self.cursor {
+        let y = ny.clamp(c.y as f64, (c.bottom() - 1) as f64);
+        if (x, y) == self.cursor {
             return Vec::new();
         }
-        self.cursor = (x, ny);
-        vec![(active, Msg::Motion { x, y: ny })]
+        self.cursor = (x, y);
+        vec![(active, Msg::Motion { x, y })]
     }
 }
 
@@ -255,7 +348,7 @@ mod tests {
     };
 
     fn hub() -> Hub {
-        let mut h = Hub::new(KEY_SCROLLLOCK, Vec::new());
+        let mut h = Hub::new(KEY_SCROLLLOCK, Vec::new(), BTreeMap::new());
         h.set_client(A, Some(("x", SCREEN)));
         h.set_client(B, Some(("x", SCREEN)));
         h
@@ -263,14 +356,14 @@ mod tests {
 
     #[test]
     fn primeiro_a_chegar_ganha_o_foco_no_meio() {
-        let mut h = Hub::new(KEY_SCROLLLOCK, Vec::new());
+        let mut h = Hub::new(KEY_SCROLLLOCK, Vec::new(), BTreeMap::new());
         let out = h.set_client(A, Some(("x", SCREEN)));
         assert_eq!(out, vec![(A, Msg::Enter { x: 960.0, y: 540.0 })]);
         assert_eq!(h.active(), Some(A));
     }
 
     #[test]
-    fn borda_direita_passa_ao_proximo_na_mesma_altura() {
+    fn borda_direita_passa_ao_proximo_no_mesmo_ponto() {
         let mut h = hub();
         // Vai até a borda direita de A devagar (sem aceleração: 1 por 1).
         for _ in 0..959 {
@@ -279,10 +372,9 @@ mod tests {
         let out = h.motion(1.0, 0.0);
         assert_eq!(
             out,
-            vec![(A, Msg::Leave), (B, Msg::Enter { x: 1.0, y: 540.0 })]
+            vec![(A, Msg::Leave), (B, Msg::Enter { x: 0.0, y: 540.0 })]
         );
         // E volta pela esquerda de B.
-        h.motion(-1.0, 0.0);
         let out = h.motion(-1.0, 0.0);
         assert_eq!(
             out,
@@ -291,12 +383,41 @@ mod tests {
                 (
                     A,
                     Msg::Enter {
-                        x: 1918.0,
+                        x: 1919.0,
                         y: 540.0
                     }
                 )
             ]
         );
+    }
+
+    #[test]
+    fn posicao_gravada_embaixo_e_parede_onde_nao_encosta() {
+        // B embaixo de A, deslocado para a direita (metade encostando).
+        let fixed = BTreeMap::from([("a".to_owned(), [0, 0]), ("b".to_owned(), [960, 1080])]);
+        let mut h = Hub::new(KEY_SCROLLLOCK, Vec::new(), fixed);
+        h.set_client(A, Some(("a", SCREEN)));
+        h.set_client(B, Some(("b", SCREEN)));
+        // Do meio de A (x=960) para baixo: cai em B, na borda de cima, x=0.
+        for _ in 0..539 {
+            h.motion(0.0, 1.0);
+        }
+        let out = h.motion(0.0, 1.0);
+        assert_eq!(
+            out,
+            vec![(A, Msg::Leave), (B, Msg::Enter { x: 0.0, y: 0.0 })]
+        );
+        // Volta para A e vai para a esquerda, onde B não encosta: parede.
+        h.motion(0.0, -1.0);
+        assert_eq!(h.active(), Some(A));
+        for _ in 0..1000 {
+            h.motion(-1.0, 0.0);
+        }
+        // Embaixo da metade esquerda de A não há ninguém: o cursor fica na borda.
+        for _ in 0..10 {
+            assert!(h.motion(0.0, 1.0).is_empty());
+        }
+        assert_eq!(h.active(), Some(A));
     }
 
     #[test]
@@ -378,7 +499,11 @@ mod tests {
 
     #[test]
     fn ordem_configurada_vale_em_qualquer_ordem_de_conexao() {
-        let mut h = Hub::new(KEY_SCROLLLOCK, vec!["esquerda".into(), "direita".into()]);
+        let mut h = Hub::new(
+            KEY_SCROLLLOCK,
+            vec!["esquerda".into(), "direita".into()],
+            BTreeMap::new(),
+        );
         h.set_client(B, Some(("direita", SCREEN)));
         h.set_client(3, Some(("outro", SCREEN)));
         h.set_client(A, Some(("Esquerda", SCREEN)));
