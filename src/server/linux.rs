@@ -38,7 +38,8 @@ enum Input {
     Key(u32, i32),
     Button(u32, bool),
     /// Movimento relativo acumulado até o fim do pacote (`SYN_REPORT`).
-    Motion(f64, f64),
+    /// Com o horário da leitura, em ms (para a aceleração).
+    Motion(f64, f64, f64),
     Wheel(i32, i32),
 }
 
@@ -192,7 +193,7 @@ async fn process(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Input>) {
             match input {
                 Input::Key(code, value) => hub.key(code, value),
                 Input::Button(code, pressed) => hub.button(code, pressed),
-                Input::Motion(dx, dy) => hub.motion(dx, dy),
+                Input::Motion(dx, dy, t) => hub.motion_at(dx, dy, t),
                 Input::Wheel(dx, dy) => hub.wheel(dx, dy),
             }
         };
@@ -326,6 +327,11 @@ async fn read_device(
     let (mut dx, mut dy) = (0f64, 0f64);
     let (mut wx, mut wy) = (0i32, 0i32);
     let mut hi_res = false;
+    // Diagnóstico: eventos lidos com atraso (do kernel até aqui), por janela de 10 s.
+    let mut late = (0u32, Duration::ZERO, std::time::Instant::now());
+    // Diagnóstico: buracos entre leituras do mouse em movimento (o receptor perdeu leituras).
+    let mut last_move: Option<std::time::SystemTime> = None;
+    let mut gaps = (0u32, Duration::ZERO);
     loop {
         // Segura enquanto houver cliente; solta quando não houver ou se ele ficar só aqui.
         let enabled = !shared.disabled.lock().unwrap().contains(name);
@@ -380,8 +386,50 @@ async fn read_device(
                 _ => {}
             },
             EventSummary::Synchronization(..) => {
+                if let Ok(lag) = std::time::SystemTime::now().duration_since(ev.timestamp())
+                    && lag > Duration::from_millis(15)
+                {
+                    late.0 += 1;
+                    late.1 = late.1.max(lag);
+                }
                 if dx != 0.0 || dy != 0.0 {
-                    let _ = tx.send(Input::Motion(dx, dy));
+                    let t = ev.timestamp();
+                    if let Some(prev) = last_move
+                        && let Ok(gap) = t.duration_since(prev)
+                        && gap > Duration::from_millis(30)
+                        && gap < Duration::from_millis(250)
+                    {
+                        gaps.0 += 1;
+                        gaps.1 = gaps.1.max(gap);
+                    }
+                    last_move = Some(t);
+                }
+                if late.2.elapsed() > Duration::from_secs(10) {
+                    if gaps.0 > 0 {
+                        info!(
+                            %name,
+                            vezes = gaps.0,
+                            maximo_ms = gaps.1.as_millis() as u64,
+                            "o mouse ficou sem mandar leitura no meio do movimento (receptor) nos últimos 10 s"
+                        );
+                        gaps = (0, Duration::ZERO);
+                    }
+                    if late.0 > 0 {
+                        info!(
+                            %name,
+                            vezes = late.0,
+                            maximo_ms = late.1.as_millis() as u64,
+                            "eventos lidos com atraso (mais de 15 ms) nos últimos 10 s"
+                        );
+                    }
+                    late = (0, Duration::ZERO, std::time::Instant::now());
+                }
+                if dx != 0.0 || dy != 0.0 {
+                    let t = ev
+                        .timestamp()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+                    let _ = tx.send(Input::Motion(dx, dy, t));
                     (dx, dy) = (0.0, 0.0);
                 }
                 if wx != 0 || wy != 0 {

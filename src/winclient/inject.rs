@@ -3,11 +3,11 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::OnceLock,
+    sync::{OnceLock, mpsc},
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
-use tokio::sync::mpsc;
 use tracing::{info, warn};
 use windows::Win32::UI::{
     HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
@@ -21,7 +21,8 @@ use windows::Win32::UI::{
     },
     WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SPI_GETKEYBOARDDELAY, SPI_GETKEYBOARDSPEED,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
     },
 };
 
@@ -56,7 +57,7 @@ pub enum Input {
 
 #[derive(Clone)]
 pub struct Injector {
-    tx: mpsc::UnboundedSender<Input>,
+    tx: mpsc::Sender<Input>,
     dry: bool,
 }
 
@@ -184,19 +185,95 @@ fn button_flags(code: u32, pressed: bool) -> Option<(MOUSE_EVENT_FLAGS, i32)> {
     })
 }
 
+/// O atraso e o intervalo da repetição de tecla configurados no Windows (Painel de Controle >
+/// Teclado).
+fn repeat_timing() -> (Duration, Duration) {
+    let mut delay = 1u32; // 0..3: 250 ms a 1 s
+    let mut speed = 31u32; // 0..31: ~2,5 a ~30 por segundo
+    // SAFETY: as duas leituras escrevem um u32 no endereço dado.
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETKEYBOARDDELAY,
+            0,
+            Some(&mut delay as *mut u32 as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        let _ = SystemParametersInfoW(
+            SPI_GETKEYBOARDSPEED,
+            0,
+            Some(&mut speed as *mut u32 as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    let delay = Duration::from_millis(250 * (delay.min(3) as u64 + 1));
+    let per_second = 2.5 + speed.min(31) as f64 * (27.5 / 31.0);
+    (delay, Duration::from_secs_f64(1.0 / per_second))
+}
+
+/// Teclas que o Windows não precisa repetir (modificadoras e de travar).
+fn repeats(code: u32) -> bool {
+    const CAPSLOCK: u32 = 58;
+    !matches!(
+        code,
+        ev::KEY_LEFTCTRL
+            | ev::KEY_RIGHTCTRL
+            | ev::KEY_LEFTSHIFT
+            | ev::KEY_RIGHTSHIFT
+            | ev::KEY_LEFTALT
+            | ev::KEY_RIGHTALT
+            | ev::KEY_LEFTMETA
+            | ev::KEY_RIGHTMETA
+            | ev::KEY_NUMLOCK
+            | ev::KEY_SCROLLLOCK
+            | CAPSLOCK
+    )
+}
+
 /// Aplica as entradas numa thread própria (o `SendInput` pode demorar com o sistema ocupado).
-fn worker(mut rx: mpsc::UnboundedReceiver<Input>) {
+///
+/// Também repete a tecla segurada: o Windows só repete as do teclado físico, não as que um
+/// programa injeta (o servidor não manda a repetição; no Linux quem repete é o compositor).
+fn worker(rx: mpsc::Receiver<Input>) {
     let mut keys: BTreeSet<u32> = BTreeSet::new();
     let mut buttons: BTreeSet<u32> = BTreeSet::new();
-    while let Some(input) = rx.blocking_recv() {
+    let (delay, interval) = repeat_timing();
+    // A tecla segurada e quando repetir.
+    let mut repeat: Option<(u32, Instant)> = None;
+    loop {
+        let input = match repeat {
+            Some((code, next)) => {
+                match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                    Ok(i) => i,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(i) = key_input(code, true) {
+                            send(&[i]);
+                        }
+                        let now = Instant::now();
+                        repeat = Some((code, (next + interval).max(now)));
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            None => match rx.recv() {
+                Ok(i) => i,
+                Err(_) => return,
+            },
+        };
         match input {
             Input::Key { code, pressed } => {
                 if let Some(i) = key_input(code, pressed) {
                     send(&[i]);
                     if pressed {
                         keys.insert(code);
+                        if repeats(code) {
+                            repeat = Some((code, Instant::now() + delay));
+                        }
                     } else {
                         keys.remove(&code);
+                        if repeat.is_some_and(|(c, _)| c == code) {
+                            repeat = None;
+                        }
                     }
                 } else {
                     tracing::debug!(code, "tecla sem scancode no Windows");
@@ -234,6 +311,7 @@ fn worker(mut rx: mpsc::UnboundedReceiver<Input>) {
                 }
             }
             Input::ReleaseAll => {
+                repeat = None;
                 let mut out = Vec::new();
                 for code in std::mem::take(&mut keys) {
                     out.extend(key_input(code, false));
@@ -259,7 +337,7 @@ impl Injector {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("crab-injecao".into())
             .spawn(move || worker(rx))?;
@@ -274,9 +352,9 @@ impl Injector {
 
     /// Só registra no log (testes).
     pub fn dry_run() -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Input>();
-        tokio::spawn(async move {
-            while let Some(i) = rx.recv().await {
+        let (tx, rx) = mpsc::channel::<Input>();
+        std::thread::spawn(move || {
+            while let Ok(i) = rx.recv() {
                 info!(?i, "dry-run");
             }
         });

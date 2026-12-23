@@ -19,10 +19,22 @@ use crate::proto::{Msg, Rect};
 
 pub type ClientId = u64;
 
-/// Ganho do mouse e aceleração: um movimento lento anda pixel por pixel; um rápido anda mais.
-const SPEED: f64 = 1.0;
-const ACCEL: f64 = 0.08;
-const MAX_GAIN: f64 = 3.5;
+/// Aceleração do mouse, como a do sistema: o ganho vem da velocidade da mão (contagens do
+/// mouse por milissegundo), suavizada no tempo. Calcular o ganho por leitura, sem suavizar,
+/// fazia o cursor andar aos trancos (num círculo, cada leitura tem uma contagem um pouco
+/// diferente e o ganho pulava).
+///
+/// Abaixo de `ACCEL_FROM` o ganho é 1 (pixel por pixel); acima, sobe `ACCEL` por contagem/ms,
+/// até `MAX_GAIN`.
+const ACCEL_FROM: f64 = 0.4;
+const ACCEL: f64 = 0.6;
+const MAX_GAIN: f64 = 3.0;
+/// Constante de tempo da suavização da velocidade.
+const SMOOTH_MS: f64 = 40.0;
+/// Intervalo usado quando não há horário (testes) e o limite de uma leitura para outra (o mouse
+/// parou: a velocidade recomeça).
+const DEFAULT_DT_MS: f64 = 8.0;
+const STOPPED_MS: f64 = 100.0;
 
 #[derive(Debug, Clone)]
 struct Slot {
@@ -58,6 +70,9 @@ pub struct Hub {
     clients: Vec<Slot>,
     active: Option<ClientId>,
     cursor: (f64, f64),
+    /// Velocidade suavizada (contagens/ms) e o horário da última leitura (ms).
+    velocity: f64,
+    last_motion_ms: Option<f64>,
     keys: BTreeMap<u32, ClientId>,
     buttons: BTreeMap<u32, ClientId>,
 }
@@ -78,6 +93,8 @@ impl Hub {
             clients: Vec::new(),
             active: None,
             cursor: (0.0, 0.0),
+            velocity: 0.0,
+            last_motion_ms: None,
             keys: BTreeMap::new(),
             buttons: BTreeMap::new(),
         }
@@ -287,16 +304,41 @@ impl Hub {
         }
     }
 
-    /// Movimento relativo do mouse (contagens do dispositivo).
+    /// Movimento relativo do mouse (contagens do dispositivo), sem horário (testes): como se as
+    /// leituras viessem a cada 8 ms.
+    #[cfg(test)]
     pub fn motion(&mut self, dx: f64, dy: f64) -> Out {
+        let t = self.last_motion_ms.unwrap_or(0.0) + DEFAULT_DT_MS;
+        self.motion_at(dx, dy, t)
+    }
+
+    /// O ganho para este movimento, pela velocidade suavizada.
+    fn gain(&mut self, dx: f64, dy: f64, t_ms: f64) -> f64 {
+        let dt = self
+            .last_motion_ms
+            .map_or(DEFAULT_DT_MS, |last| t_ms - last)
+            .clamp(0.5, STOPPED_MS * 10.0);
+        self.last_motion_ms = Some(t_ms);
+        let v = dx.hypot(dy) / dt.max(DEFAULT_DT_MS / 4.0);
+        if dt >= STOPPED_MS {
+            // Parado e voltando a mexer: começa da velocidade de agora.
+            self.velocity = dx.hypot(dy) / DEFAULT_DT_MS;
+        } else {
+            let a = 1.0 - (-dt / SMOOTH_MS).exp();
+            self.velocity += a * (v - self.velocity);
+        }
+        (1.0 + ACCEL * (self.velocity - ACCEL_FROM).max(0.0)).min(MAX_GAIN)
+    }
+
+    /// Movimento relativo do mouse (contagens do dispositivo), com o horário da leitura (ms).
+    pub fn motion_at(&mut self, dx: f64, dy: f64, t_ms: f64) -> Out {
         let Some(active) = self.active else {
             return Vec::new();
         };
         let Some(i) = self.index(active) else {
             return Vec::new();
         };
-        let speed = dx.hypot(dy);
-        let gain = (SPEED * (1.0 + ACCEL * (speed - 2.0).max(0.0))).min(MAX_GAIN);
+        let gain = self.gain(dx, dy, t_ms);
         let me = &self.clients[i];
         let c = me.screen;
         let nx = self.cursor.0 + dx * gain;
@@ -485,6 +527,32 @@ mod tests {
         assert_eq!(out, vec![(B, Msg::Enter { x: 960.0, y: 540.0 })]);
         assert!(h.set_client(B, None).is_empty());
         assert_eq!(h.active(), None);
+    }
+
+    #[test]
+    fn ganho_suave_com_velocidade_constante() {
+        // Um círculo na mão: a contagem de cada leitura varia (7, 9, 7, 9...), mas a velocidade
+        // é a mesma; o ganho não pode pular de uma leitura para outra.
+        let mut h = Hub::new(KEY_SCROLLLOCK, Vec::new(), BTreeMap::new());
+        let mut gains = Vec::new();
+        for i in 0..60 {
+            let d = if i % 2 == 0 { 7.0 } else { 9.0 };
+            gains.push(h.gain(d, 0.0, i as f64 * 8.0));
+        }
+        let tail = &gains[30..];
+        let (min, max) = tail
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(a, b), &g| (a.min(g), b.max(g)));
+        assert!(max - min < 0.12, "ganho pulando: {min:.2}..{max:.2}");
+        assert!(min > 1.2, "acelera um movimento rápido: {min:.2}");
+    }
+
+    #[test]
+    fn devagar_anda_pixel_por_pixel() {
+        let mut h = Hub::new(KEY_SCROLLLOCK, Vec::new(), BTreeMap::new());
+        for i in 0..50 {
+            assert_eq!(h.gain(1.0, 0.0, i as f64 * 8.0), 1.0);
+        }
     }
 
     #[test]
