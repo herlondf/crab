@@ -23,7 +23,7 @@ use evdev::{EventSummary, KeyCode, RelativeAxisCode};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-use super::{ALL, ClientId, Place, Platform, hubfocus::Hub};
+use super::{ClientId, Place, Platform, hubfocus::Hub};
 use crate::{
     config::ServerConfig,
     keymap,
@@ -103,32 +103,79 @@ fn wanted(dev: &evdev::Device) -> bool {
     keyboard || mouse
 }
 
+/// Os `/dev/input/event*` existentes (só lê a pasta: não abre nada).
+fn event_nodes() -> BTreeSet<PathBuf> {
+    std::fs::read_dir("/dev/input")
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("event"))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Acha os dispositivos e abre um leitor para cada um novo.
+///
+/// Só abre os nós que apareceram desde a última olhada, e fora do runtime: abrir um
+/// dispositivo pode levar dezenas de milissegundos (no Dell, abrir todos leva ~0,35 s), e
+/// fazer isso a cada 2 s no runtime travava o envio do teclado e do mouse.
 async fn watch_devices(shared: Arc<Shared>, tx: mpsc::UnboundedSender<Input>) {
     let open: Arc<Mutex<BTreeSet<PathBuf>>> = Arc::default();
+    // Nós já olhados que não são teclado nem mouse (ou sem permissão).
+    let mut skipped: BTreeSet<PathBuf> = BTreeSet::new();
     let mut warned = false;
     loop {
-        let found: Vec<(PathBuf, evdev::Device)> =
-            evdev::enumerate().filter(|(_, d)| wanted(d)).collect();
-        if found.is_empty() && !warned {
-            warn!(
-                "nenhum teclado ou mouse acessível em /dev/input: o usuário está no grupo `input`? (sudo usermod -aG input $USER e entrar de novo)"
-            );
-            warned = true;
-        }
-        for (path, dev) in found {
-            if !open.lock().unwrap().insert(path.clone()) {
-                continue;
-            }
-            let name = dev.name().unwrap_or("?").to_owned();
-            info!(%name, path = %path.display(), "dispositivo de entrada");
-            let (tx, open, grab) = (tx.clone(), open.clone(), shared.grab.subscribe());
-            tokio::spawn(async move {
-                if let Err(err) = read_device(dev, tx, grab).await {
-                    debug!(%name, "dispositivo saiu: {err:#}");
+        let nodes = event_nodes();
+        skipped.retain(|p| nodes.contains(p));
+        let new: Vec<PathBuf> = {
+            let open = open.lock().unwrap();
+            nodes
+                .iter()
+                .filter(|p| !open.contains(*p) && !skipped.contains(*p))
+                .cloned()
+                .collect()
+        };
+        if !new.is_empty() {
+            let checked = new.clone();
+            let found: Vec<(PathBuf, evdev::Device)> = tokio::task::spawn_blocking(move || {
+                checked
+                    .into_iter()
+                    .filter_map(|p| evdev::Device::open(&p).ok().map(|d| (p, d)))
+                    .filter(|(_, d)| wanted(d))
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+            for p in &new {
+                if !found.iter().any(|(f, _)| f == p) {
+                    skipped.insert(p.clone());
                 }
-                open.lock().unwrap().remove(&path);
-            });
+            }
+            if found.is_empty() && open.lock().unwrap().is_empty() && !warned {
+                warn!(
+                    "nenhum teclado ou mouse acessível em /dev/input: o usuário está no grupo `input`? (sudo usermod -aG input $USER e entrar de novo)"
+                );
+                warned = true;
+            }
+            for (path, dev) in found {
+                if !open.lock().unwrap().insert(path.clone()) {
+                    continue;
+                }
+                let name = dev.name().unwrap_or("?").to_owned();
+                info!(%name, path = %path.display(), "dispositivo de entrada");
+                let (tx, open, grab) = (tx.clone(), open.clone(), shared.grab.subscribe());
+                tokio::spawn(async move {
+                    if let Err(err) = read_device(dev, tx, grab).await {
+                        debug!(%name, "dispositivo saiu: {err:#}");
+                    }
+                    open.lock().unwrap().remove(&path);
+                });
+            }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -232,9 +279,14 @@ impl Platform for LinuxPlatform {
         }
     }
 
-    /// Texto copiado num cliente: vai para todos (quem copiou ignora o próprio texto).
-    fn set_clipboard(&self, text: String) {
-        let _ = self.0.tx.send((ALL, Msg::Clipboard { text }));
+    /// Texto copiado num cliente: vai para os outros. Para quem copiou não volta: ele
+    /// regravaria o próprio clipboard só com o texto, e a cópia perderia a formatação (HTML,
+    /// imagem) que tinha.
+    fn set_clipboard(&self, from: ClientId, text: String) {
+        let ids = self.0.hub.lock().unwrap().ids();
+        for id in ids.into_iter().filter(|&id| id != from) {
+            let _ = self.0.tx.send((id, Msg::Clipboard { text: text.clone() }));
+        }
     }
 
     /// Sem janela: espera a resposta pelo `crab parear` (ou desiste no fim do prazo).

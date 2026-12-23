@@ -55,6 +55,11 @@ impl Hub {
         self.active
     }
 
+    /// Os clientes conectados.
+    pub fn ids(&self) -> Vec<ClientId> {
+        self.clients.iter().map(|c| c.id).collect()
+    }
+
     pub fn has_clients(&self) -> bool {
         !self.clients.is_empty()
     }

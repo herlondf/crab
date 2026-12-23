@@ -480,7 +480,7 @@ impl Platform for WinPlatform {
         }
     }
 
-    fn set_clipboard(&self, text: String) {
+    fn set_clipboard(&self, _from: ClientId, text: String) {
         match arboard::Clipboard::new().and_then(|mut c| c.set_text(text.clone())) {
             Ok(()) => *LAST_REMOTE_CLIP.lock().unwrap() = Some(text),
             Err(err) => warn!(%err, "não deu para escrever no clipboard"),

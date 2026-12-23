@@ -632,6 +632,8 @@ async fn connect_once(
         }
     });
 
+    // O último texto mandado ao servidor: se ele voltar, não regrava (perderia a formatação).
+    let mut clip_sent: Option<String> = None;
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut last_seen = Instant::now();
     let mut ping_sent: Option<Instant> = None;
@@ -689,8 +691,11 @@ async fn connect_once(
                                 }
                             }
                             Msg::Clipboard { text } => {
-                                if let Some(clipboard) = clipboard {
+                                if clip_sent.as_deref() == Some(text.as_str()) {
+                                    debug!("clipboard do servidor igual ao copiado aqui: ignorado");
+                                } else if let Some(clipboard) = clipboard {
                                     debug!(bytes = text.len(), "clipboard do servidor");
+                                    clip_sent = None;
                                     clipboard.write(text).await?;
                                 }
                             }
@@ -752,6 +757,7 @@ async fn connect_once(
                             Ok(Some(text)) if !text.is_empty() => {
                                 let text = proto::clip_text(&text).to_owned();
                                 debug!(bytes = text.len(), "clipboard para o servidor");
+                                clip_sent = Some(text.clone());
                                 proto::write_msg(&mut wr, &Msg::Clipboard { text }).await?;
                             }
                             Ok(_) => {}

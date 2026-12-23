@@ -73,7 +73,8 @@ pub trait Platform: Send + Sync + 'static {
     /// Um cliente começou a sessão (`Some`, com a tela e o lado dele) ou saiu (`None`).
     fn set_client(&self, id: ClientId, client: Option<(Rect, Place)>);
     /// Texto do clipboard que veio do cliente.
-    fn set_clipboard(&self, text: String);
+    /// Texto copiado no cliente `from`.
+    fn set_clipboard(&self, from: ClientId, text: String);
     /// Pergunta ao usuário se aceita o pareamento. Pode bloquear.
     fn confirm_pairing(&self, name: &str, code: &str) -> bool;
     /// A janela respondeu ao pareamento: fecha a pergunta de [`Self::confirm_pairing`].
@@ -830,7 +831,7 @@ impl Server {
                             Some(Ok(Some(Msg::Clipboard { text }))) => {
                                 debug!(bytes = text.len(), "clipboard do cliente");
                                 crate::files::note_text();
-                                self.platform.set_clipboard(text);
+                                self.platform.set_clipboard(id, text);
                             }
                             Some(Ok(Some(Msg::Features))) => {
                                 debug!("o cliente entende arquivos");

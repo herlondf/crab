@@ -56,7 +56,7 @@ impl Platform for Demo {
         }
     }
 
-    fn set_clipboard(&self, text: String) {
+    fn set_clipboard(&self, _from: ClientId, text: String) {
         info!(%text, "clipboard recebido do cliente");
     }
 
