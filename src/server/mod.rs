@@ -1115,7 +1115,7 @@ fn elevated_state() -> Option<bool> {
 
 #[cfg(windows)]
 fn autostart_state() -> Option<bool> {
-    Some(crate::autostart::is_enabled())
+    crate::autostart::enabled_cached()
 }
 
 #[cfg(not(windows))]

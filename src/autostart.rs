@@ -92,11 +92,7 @@ mod imp {
         // de quem chamou, para não morrer junto; nem todo job deixa.
         let spawn = |flags: u32| {
             Command::new(&exe)
-                .args(
-                    crate::config::Papel::current()
-                        .background_args()
-                        .split(' '),
-                )
+                .args(crate::config::Papel::current().background_args().split(' '))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -536,8 +532,62 @@ mod imp {
 }
 
 pub use imp::ensure_running;
+#[cfg(any(windows, target_os = "linux"))]
+pub use imp::is_enabled;
 #[cfg(windows)]
 pub use imp::remove_run_key;
 pub use imp::{install, uninstall};
+
+/// Liga ou desliga o início automático (e atualiza o valor guardado da janela).
 #[cfg(any(windows, target_os = "linux"))]
-pub use imp::{is_enabled, set_enabled};
+pub fn set_enabled(on: bool) -> Result<()> {
+    let r = imp::set_enabled(on);
+    refresh_cached();
+    r
+}
+
+/// O início automático para a janela, sem esperar: o último valor lido por uma thread à parte
+/// (a cada 30 s, e logo depois de mudar). Ler na hora roda o `schtasks` (Windows) ou o
+/// `systemctl` (Linux), e a janela pede o estado a cada meio segundo: no Windows isso travava a
+/// entrega do teclado e do mouse por dezenas de milissegundos a cada vez.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn enabled_cached() -> Option<bool> {
+    let (value, _) = cache();
+    *value.lock().unwrap()
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn refresh_cached() {
+    let (_, thread) = cache();
+    thread.unpark();
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+type Cache = (std::sync::Mutex<Option<bool>>, std::thread::Thread);
+
+#[cfg(any(windows, target_os = "linux"))]
+fn cache() -> &'static Cache {
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let handle = std::thread::Builder::new()
+            .name("crab-inicio-automatico".into())
+            .spawn(|| {
+                // Espera o `get_or_init` terminar de guardar (é ele que cria esta thread).
+                while CACHE.get().is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                loop {
+                    #[cfg(windows)]
+                    let now = Some(imp::is_enabled());
+                    #[cfg(target_os = "linux")]
+                    let now = imp::is_enabled();
+                    if let Some(c) = CACHE.get() {
+                        *c.0.lock().unwrap() = now;
+                    }
+                    std::thread::park_timeout(std::time::Duration::from_secs(30));
+                }
+            })
+            .expect("thread do início automático");
+        (std::sync::Mutex::new(None), handle.thread().clone())
+    })
+}

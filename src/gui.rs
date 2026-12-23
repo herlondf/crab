@@ -1940,11 +1940,7 @@ fn start_service() {
         if let Ok(exe) = std::env::current_exe() {
             // No papel gravado (servidor ou cliente), não sempre servidor.
             let _ = std::process::Command::new(exe)
-                .args(
-                    crate::config::Papel::current()
-                        .background_args()
-                        .split(' '),
-                )
+                .args(crate::config::Papel::current().background_args().split(' '))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
