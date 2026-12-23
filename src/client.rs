@@ -691,6 +691,8 @@ async fn connect_once(
     let mut ping_sent: Option<Instant> = None;
     let mut pings = 0u32;
     let mut last_slow_warning: Option<Instant> = None;
+    let mut last_motion: Option<Instant> = None;
+    let mut last_stall_log: Option<Instant> = None;
     let mut probe = tokio::time::interval(crate::net::TEST_PING_EVERY);
     // Fora do teste o ramo fica desligado: sem isso os tiques perdidos viram rajada.
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -727,6 +729,28 @@ async fn connect_once(
                             Ok(m) => next = Some(m),
                             Err(_) => break,
                         }
+                    }
+                    // Diagnóstico: movimentos que chegaram juntos depois de uma pausa (engasgo
+                    // no caminho, não no mouse).
+                    let motions = batch.iter().filter(|m| matches!(m, Msg::Motion { .. })).count();
+                    if motions > 0 {
+                        let now = Instant::now();
+                        if let Some(prev) = last_motion {
+                            let gap = now.duration_since(prev);
+                            if motions >= 2
+                                && gap > Duration::from_millis(25)
+                                && gap < Duration::from_millis(500)
+                                && last_stall_log.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(2))
+                            {
+                                info!(
+                                    pausa_ms = gap.as_millis() as u64,
+                                    juntos = motions,
+                                    "mouse engasgou: os movimentos chegaram atrasados e juntos"
+                                );
+                                last_stall_log = Some(now);
+                            }
+                        }
+                        last_motion = Some(now);
                     }
                     for msg in proto::coalesce(batch) {
                         match msg {
