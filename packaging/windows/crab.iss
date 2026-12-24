@@ -167,6 +167,9 @@ begin
   // não mostrar o UAC a cada versão nova. Decidido aqui, antes de o [Registry] gravar a marca.
   SetupNeeded := not (ExecOk('{sys}\schtasks.exe', '/query /tn Crab') and
     ExecOk('{sys}\netsh.exe', 'advfirewall firewall show rule name=Crab'));
+  // O serviço da tela de senha (v0.16), só na instalação para todos os usuários.
+  if IsAdminInstallMode and not ExecOk('{sys}\sc.exe', 'query CrabLogon') then
+    SetupNeeded := True;
   if IsAdminInstallMode and not (RegQueryDWordValue(HKEY_LOCAL_MACHINE, 'Software\Crab',
     'AllUsersTask', V) and (V >= 2)) then
     SetupNeeded := True;
