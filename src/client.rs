@@ -105,6 +105,10 @@ pub struct Control {
     /// Windows: o ajudante da tela de senha (sem clipboard, sem parear, conecta mesmo com a
     /// sessão bloqueada).
     logon: std::sync::atomic::AtomicBool,
+    /// Pedir o movimento do mouse por UDP (config.toml; a janela muda).
+    mouse_udp: std::sync::atomic::AtomicBool,
+    /// Os movimentos estão chegando por UDP nesta conexão.
+    udp_active: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Control {
@@ -128,6 +132,8 @@ impl Control {
             focus_here: Default::default(),
             server_no_audio: Default::default(),
             logon: Default::default(),
+            mouse_udp: std::sync::atomic::AtomicBool::new(cfg.mouse_udp),
+            udp_active: Default::default(),
         })
     }
 
@@ -252,6 +258,10 @@ impl crate::service::Backend for Control {
             focus_here: connected.then(|| self.focus_here.load(Ordering::Relaxed)),
             server_audio: (connected && self.server_no_audio.load(Ordering::Relaxed))
                 .then_some(false),
+            mouse_udp: Some(crate::ipc::ShareScreen {
+                on: self.mouse_udp.load(Ordering::Relaxed),
+                ready: connected && self.udp_active.load(Ordering::Relaxed),
+            }),
         }
     }
 
@@ -274,6 +284,12 @@ impl crate::service::Backend for Control {
             Cmd::Quit => self.quit(),
             Cmd::Update => crate::update::start_update(),
             Cmd::CheckUpdate => crate::update::check_now(),
+            Cmd::SetMouseUdp(on) => {
+                config::update(|c| c.client.mouse_udp = on);
+                self.mouse_udp.store(on, Ordering::Relaxed);
+                info!(on, "movimento do mouse por UDP: reconectando");
+                self.reconnect.notify_one();
+            }
             Cmd::SetServerLayout(layout) => {
                 *self.layout_send.lock().unwrap() = Some(layout);
                 self.layout_notify.notify_one();
@@ -685,6 +701,13 @@ async fn connect_once(
     if features >= proto::LAYOUT_SINCE {
         proto::write_msg(&mut wr, &Msg::LayoutWanted).await?;
     }
+    // Movimento do mouse por UDP (escolhido nas preferências).
+    control.udp_active.store(false, Ordering::Relaxed);
+    if features >= proto::UDP_SINCE && control.mouse_udp.load(Ordering::Relaxed) {
+        proto::write_msg(&mut wr, &Msg::UdpWanted).await?;
+    }
+    let (udp_tx, mut udp_moves) = mpsc::unbounded_channel::<(f64, f64)>();
+    let mut udp_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut stream_task: Option<tokio::task::JoinHandle<()>> = None;
     // O som e o microfone: só com servidor que entende.
     let audio_task = (audio_ok && features >= proto::AUDIO_SINCE).then(|| {
@@ -735,6 +758,16 @@ async fn connect_once(
     let result: Result<()> = async {
         loop {
             tokio::select! {
+                Some((x, y)) = udp_moves.recv() => {
+                    // Fora do foco, um movimento atrasado não mexe o cursor daqui.
+                    if control.focus_here.load(Ordering::Relaxed) {
+                        let mut latest = (x, y);
+                        while let Ok(m) = udp_moves.try_recv() {
+                            latest = m;
+                        }
+                        apply(injector, Msg::Motion { x: latest.0, y: latest.1 })?;
+                    }
+                }
                 _ = control.layout_notify.notified() => {
                     let layout = control.layout_send.lock().unwrap().take();
                     if let Some(layout) = layout {
@@ -791,6 +824,19 @@ async fn connect_once(
                     for msg in proto::coalesce(batch) {
                         match msg {
                             Msg::Ping => proto::write_msg(&mut wr, &Msg::Pong).await?,
+                            Msg::UdpSetup { port, key, token } => {
+                                if let Some(t) = udp_task.take() {
+                                    t.abort();
+                                }
+                                let server = SocketAddr::new(addr.ip(), port);
+                                udp_task = Some(tokio::spawn(udp_receiver(
+                                    server,
+                                    key,
+                                    token,
+                                    udp_tx.clone(),
+                                    control.udp_active.clone(),
+                                )));
+                            }
                             Msg::Layout(layout) => {
                                 debug!(?layout, "disposição do servidor");
                                 *control.layout.lock().unwrap() = Some(layout);
@@ -921,6 +967,10 @@ async fn connect_once(
     if let Some(t) = stream_task.take() {
         t.abort();
     }
+    if let Some(t) = udp_task.take() {
+        t.abort();
+    }
+    control.udp_active.store(false, Ordering::Relaxed);
     if let Some(t) = audio_task {
         t.abort();
     }
@@ -1186,4 +1236,86 @@ async fn left_screen(control: &Control) {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     info!("esta conta saiu da tela (outra conta ou tela de senha): desconectando");
+}
+
+/// Recebe o movimento do mouse por UDP: manda o "olá" ao servidor a cada segundo (abre o caminho
+/// no firewall daqui e diz quantos movimentos chegaram) e entrega só os movimentos novos e com
+/// assinatura válida.
+async fn udp_receiver(
+    server: SocketAddr,
+    key: Vec<u8>,
+    token: u64,
+    out: mpsc::UnboundedSender<(f64, f64)>,
+    active: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let local: SocketAddr = if server.is_ipv4() {
+        "0.0.0.0:0".parse().unwrap()
+    } else {
+        "[::]:0".parse().unwrap()
+    };
+    let socket = match tokio::net::UdpSocket::bind(local).await {
+        Ok(s) => s,
+        Err(err) => {
+            warn!("movimento por UDP: não deu para abrir a porta ({err}); fica pelo TCP");
+            return;
+        }
+    };
+    if let Err(err) = socket.connect(server).await {
+        warn!("movimento por UDP: {err}; fica pelo TCP");
+        return;
+    }
+    let key = crate::udp::key(&key);
+    let mut hello = tokio::time::interval(Duration::from_secs(1));
+    let (mut hello_seq, mut last_seq, mut received) = (0u64, 0u64, 0u64);
+    let mut buf = [0u8; 512];
+    // Diagnóstico a cada 10 s: movimentos perdidos e a maior pausa no meio de um movimento.
+    let (mut lost, mut worst, mut last_at) = (0u64, Duration::ZERO, None::<Instant>);
+    let mut report = Instant::now();
+    loop {
+        tokio::select! {
+            _ = hello.tick() => {
+                hello_seq += 1;
+                let pkt = crate::udp::Packet::hello(token, hello_seq, received).seal(&key);
+                let _ = socket.send(&pkt).await;
+            }
+            r = socket.recv(&mut buf) => {
+                let Ok(n) = r else { continue };
+                let Some(pkt) = crate::udp::open(&buf[..n], &key) else { continue };
+                if pkt.token != token || pkt.kind != crate::udp::KIND_MOTION || pkt.seq <= last_seq {
+                    continue; // de outra sessão, repetido ou atrasado
+                }
+                if last_seq > 0 {
+                    lost += pkt.seq - last_seq - 1;
+                }
+                let now = Instant::now();
+                if let Some(prev) = last_at {
+                    let gap = now - prev;
+                    // Pausa maior que um quarto de segundo é a mão parada, não a rede.
+                    if gap < Duration::from_millis(250) {
+                        worst = worst.max(gap);
+                    }
+                }
+                last_at = Some(now);
+                if report.elapsed() > Duration::from_secs(10) {
+                    if lost > 0 || worst > Duration::from_millis(40) {
+                        info!(
+                            perdidos = lost,
+                            maior_pausa_ms = worst.as_millis() as u64,
+                            "mouse por UDP nos últimos 10 s"
+                        );
+                    }
+                    (lost, worst, report) = (0, Duration::ZERO, now);
+                }
+                last_seq = pkt.seq;
+                received += 1;
+                if received == 1 {
+                    info!(%server, "movimento do mouse chegando por UDP");
+                    active.store(true, Ordering::Relaxed);
+                }
+                if out.send(pkt.xy()).is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }

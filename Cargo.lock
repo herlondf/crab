@@ -1114,6 +1114,7 @@ dependencies = [
  "raw-window-handle",
  "rcgen",
  "reis",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

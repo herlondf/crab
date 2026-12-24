@@ -87,6 +87,8 @@ pub struct State {
     pub focus_here: Option<bool>,
     /// Cliente: `Some(false)` quando o servidor não tem som.
     pub server_audio: Option<bool>,
+    /// Cliente: movimento do mouse por UDP (ligado nas preferências; chegando por UDP agora).
+    pub mouse_udp: Option<ShareScreen>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,6 +182,8 @@ pub enum Cmd {
     SetShareAudio(bool),
     /// Cliente: grava a disposição do servidor sem tela.
     SetServerLayout(crate::proto::HubLayout),
+    /// Cliente: movimento do mouse por UDP (`true`) ou pelo TCP (reconecta).
+    SetMouseUdp(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -488,6 +492,7 @@ mod tests {
             server_layout: None,
             focus_here: None,
             server_audio: None,
+            mouse_udp: None,
         };
         let (mut a, mut b) = tokio::io::duplex(1 << 16);
         write_frame(&mut a, &Event::State(Box::new(state.clone())))

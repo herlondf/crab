@@ -314,6 +314,8 @@ struct Server {
     name: String,
     pairing: tokio::sync::Mutex<()>,
     session: AtomicU64,
+    /// Movimento do mouse por UDP (na mesma porta); `None` se a porta UDP não abriu.
+    udp: Option<Arc<crate::udp::Server>>,
 }
 
 /// Escuta na placa da LAN, anuncia por mDNS e atende os clientes (um por computador).
@@ -333,6 +335,13 @@ pub async fn serve(
     *control.name.lock().unwrap() = name.clone();
 
     let acceptor = tokio_rustls::TlsAcceptor::from(identity.server_config()?);
+    let udp = match crate::udp::Server::bind((iface.ip, cfg.port).into()).await {
+        Ok(u) => Some(u),
+        Err(err) => {
+            warn!("movimento do mouse por UDP indisponível (só TCP): {err:#}");
+            None
+        }
+    };
     let server = Arc::new(Server {
         platform,
         control: control.clone(),
@@ -341,6 +350,7 @@ pub async fn serve(
         name: name.clone(),
         pairing: tokio::sync::Mutex::new(()),
         session: AtomicU64::new(0),
+        udp,
     });
 
     // Distribui o que a captura gera: para um cliente ou para todos (`ALL`).
@@ -802,6 +812,10 @@ impl Server {
         // Fora do teste o ramo fica desligado: sem isso os tiques perdidos viram rajada.
         probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         latency.clear();
+        // Movimento por UDP (o cliente pede com `UdpWanted`): o número da sessão e o estado.
+        let mut udp_peer: Option<(u64, Arc<std::sync::Mutex<crate::udp::Peer>>)> = None;
+        // Última posição que foi só pelo UDP: vai também pelo TCP antes de um clique ou tecla.
+        let mut udp_unsynced: Option<(f64, f64)> = None;
         let result: Result<()> = async {
             loop {
                 tokio::select! {
@@ -832,9 +846,33 @@ impl Server {
                             {
                                 batch.push(msg);
                             }
-                            timeout(WRITE_TIMEOUT, proto::write_batch(&mut wr, &batch))
-                                .await
-                                .context("o cliente parou de receber (envio travado)")??;
+                            // Movimento por UDP: o resto (e a última posição antes dele) pelo TCP.
+                            if let (Some((token, p)), Some(udp)) = (&udp_peer, &self.udp) {
+                                let mut tcp = Vec::with_capacity(batch.len());
+                                for m in batch {
+                                    match m {
+                                        Msg::Motion { x, y } if udp.send_motion(*token, p, x, y) => {
+                                            udp_unsynced = Some((x, y));
+                                        }
+                                        Msg::Motion { .. } => {
+                                            udp_unsynced = None;
+                                            tcp.push(m);
+                                        }
+                                        other => {
+                                            if let Some((x, y)) = udp_unsynced.take() {
+                                                tcp.push(Msg::Motion { x, y });
+                                            }
+                                            tcp.push(other);
+                                        }
+                                    }
+                                }
+                                batch = tcp;
+                            }
+                            if !batch.is_empty() {
+                                timeout(WRITE_TIMEOUT, proto::write_batch(&mut wr, &batch))
+                                    .await
+                                    .context("o cliente parou de receber (envio travado)")??;
+                            }
                         }
                         None => bail!("a captura parou"),
                     },
@@ -878,6 +916,19 @@ impl Server {
                                 }
                             }
                             Some(Ok(Some(Msg::LayoutWanted))) => self.platform.want_layout(id),
+                            Some(Ok(Some(Msg::UdpWanted))) => {
+                                if let Some(udp) = &self.udp
+                                    && udp_peer.is_none()
+                                {
+                                    let (key, token, p) = udp.register()?;
+                                    udp_peer = Some((token, p));
+                                    let port = udp.port();
+                                    timeout(WRITE_TIMEOUT, proto::write_msg(&mut wr, &Msg::UdpSetup { port, key, token }))
+                                        .await
+                                        .context("o cliente parou de receber (envio travado)")??;
+                                    debug!("movimento por UDP combinado com o cliente");
+                                }
+                            }
                             Some(Ok(Some(Msg::SetLayout(layout)))) => {
                                 info!(%peer, "disposição nova vinda do cliente");
                                 self.platform.set_layout(layout);
@@ -915,6 +966,9 @@ impl Server {
         .await;
 
         reader.abort();
+        if let (Some((token, _)), Some(udp)) = (&udp_peer, &self.udp) {
+            udp.unregister(*token);
+        }
         self.control.net.cancel_test();
         self.platform.set_client(id, peer, None);
         crate::files::set_peer(id, None);
@@ -1012,6 +1066,7 @@ impl crate::service::Backend for Control {
             server_layout: None,
             focus_here: None,
             server_audio: None,
+            mouse_udp: None,
         }
     }
 
@@ -1088,7 +1143,8 @@ impl crate::service::Backend for Control {
             Cmd::SetShareScreen(_)
             | Cmd::WatchScreen
             | Cmd::SetShareAudio(_)
-            | Cmd::SetServerLayout(_) => {}
+            | Cmd::SetServerLayout(_)
+            | Cmd::SetMouseUdp(_) => {}
         }
     }
 }

@@ -91,6 +91,9 @@ pub struct ClientConfig {
     /// Usar o som e o microfone do servidor (o som daqui toca nele; o microfone dele aparece
     /// aqui como "Crab").
     pub share_audio: bool,
+    /// Movimento do mouse por UDP (mais fluido no Wi-Fi: um pacote perdido não segura os
+    /// outros). `false`: tudo pelo TCP.
+    pub mouse_udp: bool,
 }
 
 impl Default for ClientConfig {
@@ -100,6 +103,7 @@ impl Default for ClientConfig {
             server: "auto".into(),
             share_screen: false,
             share_audio: false,
+            mouse_udp: true,
         }
     }
 }
