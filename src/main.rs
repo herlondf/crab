@@ -67,7 +67,14 @@ enum Command {
         /// Roda sem janela e grava o log num arquivo (usado pelo início automático).
         #[arg(long)]
         background: bool,
+        /// Windows: o ajudante da tela de senha (aberto pelo serviço `CrabLogon`, como SYSTEM).
+        #[arg(long, hide = true)]
+        logon: bool,
     },
+    /// Windows: o serviço da tela de senha (só o gerenciador de serviços chama).
+    #[cfg(windows)]
+    #[command(hide = true)]
+    LogonService,
     /// Abre a janela do Crab.
     Gui,
     /// A tela do computador com o foco (aberta pelo servidor).
@@ -212,6 +219,11 @@ fn main() -> Result<()> {
             hide_own_console();
             return viewer::run();
         }
+        #[cfg(windows)]
+        Command::LogonService => {
+            init_log(true, Some("crab-servico-tela-de-senha.log"))?;
+            return winclient::logon::run_service();
+        }
         _ => {}
     }
     #[cfg(any(target_os = "linux", windows))]
@@ -220,19 +232,24 @@ fn main() -> Result<()> {
         Command::Client {
             background: true,
             ..
-        }
+        } | Command::Client { logon: true, .. }
     );
+    #[cfg(any(target_os = "linux", windows))]
+    let log_name =
+        matches!(&command, Command::Client { logon: true, .. }).then_some("crab-tela-de-senha.log");
     #[cfg(not(any(target_os = "linux", windows)))]
-    let client_background = false;
+    let (client_background, log_name) = (false, None);
     let background = matches!(&command, Command::Server(a) if a.background) || client_background;
-    init_log(background)?;
+    init_log(background, log_name)?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run(command))
 }
 
-fn init_log(background: bool) -> Result<()> {
+/// `file`: o nome do log na pasta comum (`%ProgramData%\Crab`), para o serviço e o ajudante da
+/// tela de senha (o SYSTEM não tem a pasta de uma conta); `None`: `crab.log` na pasta da conta.
+fn init_log(background: bool, file: Option<&str>) -> Result<()> {
     use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt};
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     // Cópia em memória, sem cores, para a janela mostrar ao vivo.
@@ -243,7 +260,10 @@ fn init_log(background: bool) -> Result<()> {
         .with_writer(logbuf::MakeWriter);
     let registry = tracing_subscriber::registry().with(filter).with(memory);
     if background {
-        let path = config::log_dir()?.join("crab.log");
+        let path = match file.and_then(|f| config::shared_dir().map(|d| d.join(f))) {
+            Some(p) => p,
+            None => config::log_dir()?.join("crab.log"),
+        };
         // Mantém só o log da última execução e da anterior.
         let _ = std::fs::rename(&path, path.with_extension("log.old"));
         let file = std::fs::File::create(&path)?;
@@ -298,11 +318,22 @@ async fn run(command: Command) -> Result<()> {
         }
         #[cfg(any(target_os = "linux", windows))]
         Command::Client {
-            server, dry_run, ..
+            server,
+            dry_run,
+            logon,
+            ..
         } => {
             if let Some(server) = server {
                 cfg.client.server = server;
             }
+            #[cfg(windows)]
+            if logon {
+                let control = client::Control::new(&cfg.client);
+                control.set_logon();
+                return client::run(control, false).await;
+            }
+            #[cfg(not(windows))]
+            let _ = logon;
             if dry_run {
                 let control = client::Control::new(&cfg.client);
                 service::spawn(control.clone(), control.status.subscribe());
@@ -392,6 +423,8 @@ async fn run(command: Command) -> Result<()> {
             }
         }
         Command::Uninstall => autostart::uninstall(),
+        #[cfg(windows)]
+        Command::LogonService => unreachable!("tratado antes do runtime"),
         Command::Gui | Command::Open | Command::Start | Command::Tela => {
             unreachable!("tratados em main")
         }

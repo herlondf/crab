@@ -101,13 +101,76 @@ fn virtual_key_of(code: u32) -> Option<u16> {
     }
 }
 
+/// Prende esta thread à área de trabalho que recebe a entrada agora. O `SendInput` só chega à
+/// área de trabalho da própria thread: na tela de senha (`Winlogon`) o ajudante precisa estar
+/// nela, e ela troca com o bloqueio e o desbloqueio. Para um processo comum a tela de senha não
+/// abre (sem permissão) e nada muda.
+fn follow_input_desktop(force: bool) {
+    use std::cell::Cell;
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_CONTROL_FLAGS, OpenInputDesktop, SetThreadDesktop,
+    };
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    thread_local!(static LAST: Cell<Option<Instant>> = const { Cell::new(None) });
+    // No máximo a cada 200 ms (o movimento do mouse chama isto a cada evento), a não ser
+    // forçado (a entrada foi recusada: a área de trabalho acabou de trocar).
+    if !force
+        && LAST
+            .get()
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(200))
+    {
+        return;
+    }
+    LAST.set(Some(Instant::now()));
+    thread_local!(static CURRENT: Cell<Option<isize>> = const { Cell::new(None) });
+    // SAFETY: a área de trabalho aberta fica com a thread; a anterior (aberta aqui) é fechada
+    // depois da troca. A inicial do processo nunca é fechada.
+    unsafe {
+        let Ok(desk) = OpenInputDesktop(
+            DESKTOP_CONTROL_FLAGS(0),
+            false,
+            windows::Win32::System::StationsAndDesktops::DESKTOP_ACCESS_FLAGS(GENERIC_ALL),
+        ) else {
+            return;
+        };
+        if SetThreadDesktop(desk).is_ok() {
+            if let Some(old) = CURRENT.replace(Some(desk.0 as isize)) {
+                let _ = CloseDesktop(windows::Win32::System::StationsAndDesktops::HDESK(
+                    old as *mut _,
+                ));
+            }
+        } else {
+            let _ = CloseDesktop(desk);
+        }
+    }
+}
+
 fn send(inputs: &[INPUT]) {
+    follow_input_desktop(false);
     // SAFETY: os INPUT são montados aqui e o tamanho é o da struct.
-    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    let mut sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    if (sent as usize) < inputs.len() {
+        // Talvez a tela de senha tenha acabado de abrir ou fechar: segue e tenta de novo.
+        follow_input_desktop(true);
+        // SAFETY: como acima.
+        sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    }
     if (sent as usize) < inputs.len() {
         // Janela elevada em foco com o Crab sem privilégios (o Windows bloqueia), ou a tela
-        // protegida do UAC/bloqueio.
-        tracing::debug!("SendInput entregou {sent} de {}", inputs.len());
+        // protegida do UAC/bloqueio. No máximo um aviso a cada 10 s.
+        use std::cell::Cell;
+        thread_local!(static WARNED: Cell<Option<Instant>> = const { Cell::new(None) });
+        if WARNED
+            .get()
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(10))
+        {
+            WARNED.set(Some(Instant::now()));
+            tracing::warn!(
+                "o Windows recusou a entrada ({sent} de {}): {}",
+                inputs.len(),
+                windows::core::Error::from_thread()
+            );
+        }
     }
 }
 

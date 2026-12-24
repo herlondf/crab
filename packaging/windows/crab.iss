@@ -159,6 +159,8 @@ begin
   Exe := ExpandConstant('{app}\crab.exe');
   if FileExists(Exe) then
     Exec(Exe, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  // O serviço da tela de senha segura o crab.exe; o `setup-admin` o liga de novo.
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop CrabLogon', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM crab.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   RemovePerUserCopy;
   // Já preparado (atualização)? Consultar não pede administrador; só pede se faltar algo, para

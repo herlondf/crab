@@ -221,6 +221,13 @@ pub fn install(user: &str, exe: &Path) -> Result<()> {
 
     // O início automático antigo (chave Run, sem elevação) sai, para não subirem dois.
     crate::autostart::remove_run_key();
+    // A tela de senha (cliente instalado para todos): o serviço só age com este computador
+    // como cliente, então fica instalado nos dois papéis.
+    if user == ALL_USERS
+        && let Err(err) = crate::winclient::logon::install(exe)
+    {
+        warn!("serviço da tela de senha: {err:#}");
+    }
     Ok(())
 }
 
@@ -277,6 +284,7 @@ fn firewall(exe: &Path) -> Result<()> {
 
 /// Rodado elevado: desfaz o `install`.
 pub fn uninstall(exe: &Path) -> Result<()> {
+    crate::winclient::logon::uninstall();
     let _ = quiet("schtasks")
         .args(["/delete", "/tn", TASK, "/f"])
         .status();
