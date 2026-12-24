@@ -102,6 +102,9 @@ pub struct Control {
     focus_here: std::sync::atomic::AtomicBool,
     /// O servidor respondeu que não tem som (nesta conexão).
     server_no_audio: Arc<std::sync::atomic::AtomicBool>,
+    /// Windows: o ajudante da tela de senha (sem clipboard, sem parear, conecta mesmo com a
+    /// sessão bloqueada).
+    logon: std::sync::atomic::AtomicBool,
 }
 
 impl Control {
@@ -124,6 +127,7 @@ impl Control {
             layout_notify: Notify::new(),
             focus_here: Default::default(),
             server_no_audio: Default::default(),
+            logon: Default::default(),
         })
     }
 
@@ -160,6 +164,25 @@ impl Control {
     }
 
     /// Sai do Crab. Como serviço, para o serviço (senão o systemd o reiniciaria).
+    /// Este processo é o ajudante da tela de senha (Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn set_logon(&self) {
+        self.logon.store(true, Ordering::Relaxed);
+    }
+
+    /// Pode conectar agora? No Windows, só o Crab da conta que está na tela e desbloqueada; o
+    /// ajudante da tela de senha, sempre (o serviço o fecha quando não precisa mais dele).
+    fn on_screen(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.logon.load(Ordering::Relaxed) || crate::winclient::session::on_screen()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
     pub fn quit(&self) -> ! {
         info!("saindo");
         #[cfg(target_os = "linux")]
@@ -305,6 +328,15 @@ impl crate::service::Backend for Control {
 }
 
 pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
+    let logon = control.logon.load(Ordering::Relaxed);
+    if logon {
+        // O ajudante da tela de senha não pareia: ninguém confirmaria o código ali.
+        if Peers::load().ok().and_then(|p| p.server).is_none() {
+            warn!("tela de senha: este computador não está pareado com um servidor; esperando");
+            std::future::pending::<()>().await;
+        }
+        info!("tela de senha: ajudante conectando ao servidor");
+    }
     let identity = Identity::load_or_create(&config::data_dir()?)?;
     let name = control.name.clone();
 
@@ -316,7 +348,10 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
             .then(|| Arc::new(plat::screen::Capture::test()));
         (Injector::dry_run(), None, capture)
     } else {
-        open_platform(gst).await?
+        let (injector, clipboard, capture) = open_platform(gst).await?;
+        // Tela de senha: sem clipboard (nada copiado ali vai para fora, nem o contrário).
+        let clipboard = if logon { None } else { clipboard };
+        (injector, clipboard, capture)
     };
     control
         .screen_ready
@@ -351,11 +386,12 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
         // Windows com várias contas logadas: só conecta o Crab da conta que está na tela (os
         // outros derrubariam um ao outro no servidor). Troca de conta: este solta e o outro
         // assume.
-        if !crate::server::session_active() {
-            info!("esta conta não está na tela: esperando");
+        // Bloqueada (tela de senha), quem conecta é o ajudante da tela de senha.
+        if !control.on_screen() {
+            info!("esta conta não está na tela (ou está bloqueada): esperando");
             control.status.send_replace(Status::Searching);
-            while !crate::server::session_active() {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+            while !control.on_screen() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
             info!("esta conta voltou para a tela");
         }
@@ -375,7 +411,7 @@ pub async fn run(control: Arc<Control>, dry_run: bool) -> Result<()> {
             ) => Some(r),
             _ = paused.wait_for(|p| *p) => None,
             _ = control.reconnect.notified() => None,
-            _ = left_screen() => None,
+            _ = left_screen(&control) => None,
         };
         injector.send(Input::ReleaseAll)?;
         let Some(result) = result else {
@@ -1140,13 +1176,14 @@ fn autostart_state() -> Option<bool> {
     crate::autostart::enabled_cached()
 }
 
-/// Termina quando a conta deste processo sai da tela (outra conta do Windows assumiu).
-async fn left_screen() {
+/// Termina quando a conta deste processo sai da tela (outra conta do Windows assumiu, ou a
+/// sessão foi bloqueada e a tela de senha está à frente).
+async fn left_screen(control: &Control) {
     if cfg!(not(windows)) {
         return std::future::pending().await;
     }
-    while crate::server::session_active() {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+    while control.on_screen() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    info!("outra conta está na tela: desconectando");
+    info!("esta conta saiu da tela (outra conta ou tela de senha): desconectando");
 }

@@ -7,5 +7,7 @@
 
 pub mod clipboard;
 pub mod inject;
+pub mod logon;
 pub mod screen;
+pub mod session;
 pub mod tray;

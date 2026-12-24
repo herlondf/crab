@@ -159,12 +159,17 @@ begin
   Exe := ExpandConstant('{app}\crab.exe');
   if FileExists(Exe) then
     Exec(Exe, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  // O serviço da tela de senha segura o crab.exe; o `setup-admin` o liga de novo.
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop CrabLogon', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM crab.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
   RemovePerUserCopy;
   // Já preparado (atualização)? Consultar não pede administrador; só pede se faltar algo, para
   // não mostrar o UAC a cada versão nova. Decidido aqui, antes de o [Registry] gravar a marca.
   SetupNeeded := not (ExecOk('{sys}\schtasks.exe', '/query /tn Crab') and
     ExecOk('{sys}\netsh.exe', 'advfirewall firewall show rule name=Crab'));
+  // O serviço da tela de senha (v0.16), só na instalação para todos os usuários.
+  if IsAdminInstallMode and not ExecOk('{sys}\sc.exe', 'query CrabLogon') then
+    SetupNeeded := True;
   if IsAdminInstallMode and not (RegQueryDWordValue(HKEY_LOCAL_MACHINE, 'Software\Crab',
     'AllUsersTask', V) and (V >= 2)) then
     SetupNeeded := True;

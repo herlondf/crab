@@ -160,7 +160,9 @@ Notebook com a tampa fechada: `HandleLidSwitch=ignore` no `/etc/systemd/logind.c
 **Windows como cliente**: `crab papel cliente` (pede o UAC uma vez: o cliente roda como
 administrador, senão programas abertos como administrador, como o Delphi, não recebem o
 teclado). `crab papel servidor` volta. O cliente Windows recebe teclado, mouse, clipboard e
-arquivos; a tela e o som do cliente Windows ainda não.
+arquivos; a tela e o som do cliente Windows ainda não. Na **tela de senha** do Windows (bloqueio,
+login, troca de usuário) o teclado e o mouse também chegam, pelo serviço `CrabLogon` (instalação
+para todos os usuários).
 
 ## Uso
 
