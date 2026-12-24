@@ -1132,12 +1132,12 @@ pub fn notify(title: &str, body: &str) {
 /// O início automático, como a janela mostra (`None`: não instalado).
 #[cfg(target_os = "linux")]
 fn autostart_state() -> Option<bool> {
-    crate::autostart::is_enabled()
+    crate::autostart::enabled_cached()
 }
 
 #[cfg(windows)]
 fn autostart_state() -> Option<bool> {
-    Some(crate::autostart::is_enabled())
+    crate::autostart::enabled_cached()
 }
 
 /// Termina quando a conta deste processo sai da tela (outra conta do Windows assumiu).

@@ -95,6 +95,21 @@ async fn run_script(
 
     info!(%text, "digitando");
     for ch in text.chars() {
+        // `^C` no texto (o caractere 0x03): espera 3 s e aperta Ctrl+C (testa atalhos).
+        if ch == '\u{3}' {
+            pause(3000).await;
+            info!("Ctrl+C");
+            for (code, pressed) in [
+                (KEY_LEFTCTRL, true),
+                (46, true), // C
+                (46, false),
+                (KEY_LEFTCTRL, false),
+            ] {
+                send(Msg::Key { code, pressed });
+                pause(40).await;
+            }
+            continue;
+        }
         let Some(strokes) = abnt2_strokes(ch) else {
             warn!(%ch, "caractere sem tecla no ABNT2; pulado");
             continue;

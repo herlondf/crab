@@ -1938,8 +1938,9 @@ fn start_service() {
     {
         use std::os::windows::process::CommandExt;
         if let Ok(exe) = std::env::current_exe() {
+            // No papel gravado (servidor ou cliente), não sempre servidor.
             let _ = std::process::Command::new(exe)
-                .args(["server", "--background"])
+                .args(crate::config::Papel::current().background_args().split(' '))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

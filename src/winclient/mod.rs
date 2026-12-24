@@ -8,3 +8,4 @@
 pub mod clipboard;
 pub mod inject;
 pub mod screen;
+pub mod tray;

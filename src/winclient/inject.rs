@@ -111,6 +111,21 @@ fn send(inputs: &[INPUT]) {
     }
 }
 
+/// A tecla virtual do scancode no layout de teclado da janela em foco (0 se não houver).
+fn virtual_key_for(scan: u16, ext: bool) -> u16 {
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::{GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW},
+        WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
+    // SAFETY: consultas sem pré-condições; a janela pode não existir (layout do sistema).
+    unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let layout = GetKeyboardLayout(thread);
+        let code = scan as u32 | if ext { 0xE000 } else { 0 };
+        MapVirtualKeyExW(code, MAPVK_VSC_TO_VK_EX, Some(layout)) as u16
+    }
+}
+
 fn key_input(code: u32, pressed: bool) -> Option<INPUT> {
     let up = if pressed {
         KEYBD_EVENT_FLAGS(0)
@@ -127,12 +142,19 @@ fn key_input(code: u32, pressed: bool) -> Option<INPUT> {
         }
     } else {
         let (scan, ext) = scancode_of(code)?;
-        let mut flags = KEYEVENTF_SCANCODE | up;
+        // A tecla física (scancode) e também a tecla virtual pelo layout da janela em foco: só
+        // com o scancode, o Windows Terminal perde as letras e os atalhos (Ctrl+C) e só aceita
+        // teclas como o Enter.
+        let vk = virtual_key_for(scan, ext);
+        let mut flags = up;
+        if vk == 0 {
+            flags |= KEYEVENTF_SCANCODE;
+        }
         if ext {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
         KEYBDINPUT {
-            wVk: VIRTUAL_KEY(0),
+            wVk: VIRTUAL_KEY(vk),
             wScan: scan,
             dwFlags: flags,
             time: 0,

@@ -78,9 +78,10 @@ Name: "{autodesktop}\Crab"; Filename: "{sys}\conhost.exe"; Parameters: "--headle
 
 [Registry]
 ; Sem a preparação do sistema, o início é pela chave Run (sem privilégios). Com ela, quem sobe o
-; Crab é a tarefa agendada elevada que o `crab setup-admin` cria.
+; Crab é a tarefa agendada elevada que o `crab setup-admin` cria. `start` sobe no papel gravado
+; (servidor ou cliente, `crab papel`).
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Crab"; \
-  ValueData: """{sys}\conhost.exe"" --headless ""{app}\crab.exe"" server --background"; Tasks: autostart and not system; Flags: uninsdeletevalue
+  ValueData: """{sys}\conhost.exe"" --headless ""{app}\crab.exe"" start"; Tasks: autostart and not system; Flags: uninsdeletevalue
 ; Marca que a preparação do sistema foi feita, para a desinstalação desfazê-la.
 Root: HKA; Subkey: "Software\Crab"; ValueType: dword; ValueName: "SystemSetup"; ValueData: 1; Tasks: system; Flags: uninsdeletekey
 ; A tarefa já é a de todas as contas (as versões antigas criavam só para quem instalou).

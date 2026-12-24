@@ -402,8 +402,12 @@ async fn run(command: Command) -> Result<()> {
 
 #[cfg(windows)]
 async fn run_client(cfg: &Config) -> Result<()> {
-    // Cliente no Windows: sem bandeja por enquanto (a janela abre pelo menu Iniciar).
+    // Cliente no Windows: o ícone na bandeja fica enquanto o Crab roda (fechar a janela não
+    // fecha o Crab).
     let control = client::Control::new(&cfg.client);
+    if let Err(err) = winclient::tray::spawn(control.clone()) {
+        tracing::warn!("bandeja: {err:#}");
+    }
     service::spawn(control.clone(), control.status.subscribe());
     update::spawn_checker();
     client::run(control, false).await
