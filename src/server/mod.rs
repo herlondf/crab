@@ -325,7 +325,7 @@ pub async fn serve(
     mut events: mpsc::UnboundedReceiver<(ClientId, Msg)>,
     control: Arc<Control>,
 ) -> Result<()> {
-    let iface = netif::choose(&cfg.bind)?;
+    let mut iface = netif::choose(&cfg.bind)?;
     let identity = Identity::load_or_create(&config::data_dir()?)?;
     let name = cfg.name.clone().unwrap_or_else(config::hostname);
     let fingerprint = identity.fingerprint();
@@ -335,13 +335,15 @@ pub async fn serve(
     *control.name.lock().unwrap() = name.clone();
 
     let acceptor = tokio_rustls::TlsAcceptor::from(identity.server_config()?);
-    let udp = match crate::udp::Server::bind((iface.ip, cfg.port).into()).await {
-        Ok(u) => Some(u),
-        Err(err) => {
-            warn!("movimento do mouse por UDP indisponível (só TCP): {err:#}");
-            None
-        }
-    };
+    // Em todas as placas: se o IP da placa mudar, o UDP continua valendo sem reabrir.
+    let udp =
+        match crate::udp::Server::bind((std::net::Ipv4Addr::UNSPECIFIED, cfg.port).into()).await {
+            Ok(u) => Some(u),
+            Err(err) => {
+                warn!("movimento do mouse por UDP indisponível (só TCP): {err:#}");
+                None
+            }
+        };
     let server = Arc::new(Server {
         platform,
         control: control.clone(),
@@ -385,6 +387,12 @@ pub async fn serve(
             continue;
         }
         waiting_logged = false;
+        // O IP da placa pode ter mudado (o roteador deu outro endereço).
+        if let Ok(now) = netif::choose(&cfg.bind) {
+            iface = now;
+        }
+        *control.addr.lock().unwrap() = format!("{}:{}", iface.ip, cfg.port);
+        *control.interface.lock().unwrap() = iface.name.clone();
         // A conta que saiu da tela pode demorar um instante para soltar a porta.
         let listener = match TcpListener::bind((iface.ip, cfg.port)).await {
             Ok(l) => l,
@@ -420,6 +428,8 @@ pub async fn serve(
             .ok();
         control.idle();
 
+        let mut ip_check = Instant::now();
+        let mut ip_changed = false;
         loop {
             tokio::select! {
                 accepted = listener.accept() => {
@@ -436,11 +446,26 @@ pub async fn serve(
                     if !session_active() {
                         break;
                     }
+                    // A cada 5 s: o IP da placa mudou? Escuta e anuncia no novo.
+                    if ip_check.elapsed() > Duration::from_secs(5) {
+                        ip_check = Instant::now();
+                        if let Ok(now) = netif::choose(&cfg.bind)
+                            && now.ip != iface.ip
+                        {
+                            info!(antes = %iface.ip, agora = %now.ip, "o IP desta placa mudou: escutando no novo");
+                            ip_changed = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
-        // Esta conta saiu da tela: larga a porta e o Fedora (que reconecta na conta nova).
-        info!("esta conta do Windows saiu da tela; o Crab dela solta os outros computadores");
+        if ip_changed {
+            // Os clientes reconectam no endereço novo (anunciado por mDNS).
+        } else {
+            // Esta conta saiu da tela: larga a porta e o Fedora (que reconecta na conta nova).
+            info!("esta conta do Windows saiu da tela; o Crab dela solta os outros computadores");
+        }
         drop(listener);
         drop(announce);
         for (_, c) in std::mem::take(&mut *control.clients.lock().unwrap()) {

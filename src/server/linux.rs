@@ -23,7 +23,10 @@ use evdev::{EventSummary, KeyCode, RelativeAxisCode};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-use super::{ClientId, Place, Platform, hubfocus::Hub};
+use super::{
+    ClientId, Place, Platform,
+    hubfocus::{Hub, LOCAL},
+};
 use crate::{
     config::ServerConfig,
     keymap,
@@ -56,6 +59,102 @@ struct Shared {
     devices: Mutex<std::collections::BTreeMap<PathBuf, (String, &'static str)>>,
     /// Os que ficam só aqui (pelo nome).
     disabled: Mutex<BTreeSet<String>>,
+    /// Teclado virtual para digitar no terminal da tela deste computador.
+    local: LocalKeys,
+}
+
+/// Nome do teclado virtual (fora da procura de dispositivos: senão o Crab leria o que digita).
+const VIRTUAL_NAME: &str = "Crab: teclado deste computador";
+
+/// Digita no terminal da tela deste computador por um teclado virtual (`/dev/uinput`).
+struct LocalKeys {
+    dev: Mutex<Option<evdev::uinput::VirtualDevice>>,
+    down: Mutex<BTreeSet<u16>>,
+}
+
+impl LocalKeys {
+    fn open() -> Self {
+        let dev = (|| -> std::io::Result<evdev::uinput::VirtualDevice> {
+            let mut keys = evdev::AttributeSet::<KeyCode>::new();
+            for code in 1..=248u16 {
+                keys.insert(KeyCode::new(code));
+            }
+            evdev::uinput::VirtualDevice::builder()?
+                .name(VIRTUAL_NAME)
+                .with_keys(&keys)?
+                .build()
+        })();
+        let dev = match dev {
+            Ok(d) => Some(d),
+            Err(err) => {
+                warn!(
+                    "sem teclado virtual ({err}): este computador não aparece no mapa para digitar nele. Falta permissão no /dev/uinput (regra do udev para o grupo input)"
+                );
+                None
+            }
+        };
+        Self {
+            dev: Mutex::new(dev),
+            down: Mutex::default(),
+        }
+    }
+
+    fn available(&self) -> bool {
+        self.dev.lock().unwrap().is_some()
+    }
+
+    fn emit(&self, code: u16, value: i32) {
+        if let Some(dev) = self.dev.lock().unwrap().as_mut() {
+            let ev = evdev::InputEvent::new_now(evdev::EventType::KEY.0, code, value);
+            if let Err(err) = dev.emit(&[ev]) {
+                debug!("teclado virtual: {err}");
+            }
+        }
+    }
+
+    /// Tecla para o terminal daqui: apertada de novo vira repetição (o terminal repete).
+    fn key(&self, code: u32, pressed: bool) {
+        let code = code as u16;
+        let value = {
+            let mut down = self.down.lock().unwrap();
+            match pressed {
+                true if !down.insert(code) => 2,
+                true => 1,
+                false => {
+                    down.remove(&code);
+                    0
+                }
+            }
+        };
+        self.emit(code, value);
+    }
+
+    /// Solta tudo (o foco saiu daqui).
+    fn release_all(&self) {
+        let down: Vec<u16> = std::mem::take(&mut *self.down.lock().unwrap())
+            .into_iter()
+            .collect();
+        for code in down {
+            self.emit(code, 0);
+        }
+    }
+}
+
+/// O tamanho da tela deste computador (a do terminal), para o mapa.
+fn local_screen() -> Rect {
+    let (width, height) = std::fs::read_to_string("/sys/class/graphics/fb0/virtual_size")
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.trim().split_once(',')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .unwrap_or((1366, 768));
+    Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    }
 }
 
 impl Shared {
@@ -177,7 +276,14 @@ pub fn start(cfg: &ServerConfig) -> Result<(Arc<dyn Platform>, Events)> {
         switch_key: Mutex::new(cfg.switch_key.clone()),
         devices: Mutex::default(),
         disabled: Mutex::new(cfg.dispositivos_desligados.iter().cloned().collect()),
+        local: LocalKeys::open(),
     });
+    if shared.local.available() {
+        let name = cfg.name.clone().unwrap_or_else(crate::config::hostname);
+        let screen = local_screen();
+        info!(%name, ?screen, "este computador também aparece no mapa (para digitar no terminal dele)");
+        shared.hub.lock().unwrap().set_local(&name, screen);
+    }
     let (in_tx, in_rx) = mpsc::unbounded_channel();
     tokio::spawn(process(shared.clone(), in_rx));
     tokio::spawn(watch_devices(shared.clone(), in_tx));
@@ -199,8 +305,18 @@ async fn process(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Input>) {
         };
         // O foco mudou de computador: a janela mostra onde está.
         let moved = out.iter().any(|(_, m)| matches!(m, Msg::Enter { .. }));
-        for m in out {
-            let _ = shared.tx.send(m);
+        for (id, m) in out {
+            if id != LOCAL {
+                let _ = shared.tx.send((id, m));
+                continue;
+            }
+            // Para o terminal da tela deste computador: só as teclas (sem mouse no terminal).
+            match m {
+                Msg::Key { code, pressed } => shared.local.key(code, pressed),
+                Msg::Leave => shared.local.release_all(),
+                Msg::Enter { .. } => info!("teclado neste computador (terminal da tela dele)"),
+                _ => {}
+            }
         }
         if moved {
             shared.send_layout();
@@ -211,6 +327,9 @@ async fn process(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Input>) {
 /// É teclado (tem letras) ou mouse (tem movimento relativo)? O resto (botão de energia, tampa,
 /// tomadas de áudio) fica de fora.
 fn wanted(dev: &evdev::Device) -> bool {
+    if dev.name() == Some(VIRTUAL_NAME) {
+        return false; // o teclado virtual do próprio Crab
+    }
     let keyboard = is_keyboard(dev);
     let mouse = dev.supported_relative_axes().is_some_and(|r| {
         r.contains(RelativeAxisCode::REL_X) && r.contains(RelativeAxisCode::REL_Y)
