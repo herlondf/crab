@@ -444,8 +444,10 @@ StartupNotify=false
             println!(
                 "Servidor: o teclado e o mouse ligados aqui vão para os outros computadores. \
                  Para subir sem login: sudo loginctl enable-linger $USER. Para ler o teclado e o \
-                 mouse: o usuário no grupo input (sudo usermod -aG input $USER). Para parear: \
-                 crab parear."
+                 mouse: o usuário no grupo input (sudo usermod -aG input $USER). Para digitar \
+                 no terminal deste computador pelo Crab (teclado virtual): a regra \
+                 KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\" \
+                 em /etc/udev/rules.d/60-crab-uinput.rules e reiniciar. Para parear: crab parear."
             );
         }
         Ok(())
