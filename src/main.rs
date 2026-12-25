@@ -30,6 +30,7 @@ mod screen;
 mod server;
 mod service;
 mod tls;
+mod udp;
 mod update;
 mod viewer;
 #[cfg(windows)]

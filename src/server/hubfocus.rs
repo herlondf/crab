@@ -19,6 +19,10 @@ use crate::proto::{Msg, Rect};
 
 pub type ClientId = u64;
 
+/// O próprio servidor como destino (a tela dele, pelo teclado virtual do Linux): o cursor
+/// entra nele como num cliente e as teclas vão para o terminal da tela dele.
+pub const LOCAL: ClientId = u64::MAX - 1;
+
 /// Aceleração do mouse, como a do sistema: o ganho vem da velocidade da mão (contagens do
 /// mouse por milissegundo), suavizada no tempo. Calcular o ganho por leitura, sem suavizar,
 /// fazia o cursor andar aos trancos (num círculo, cada leitura tem uma contagem um pouco
@@ -114,11 +118,29 @@ impl Hub {
 
     /// Os clientes conectados.
     pub fn ids(&self) -> Vec<ClientId> {
-        self.clients.iter().map(|c| c.id).collect()
+        self.clients
+            .iter()
+            .map(|c| c.id)
+            .filter(|&id| id != LOCAL)
+            .collect()
     }
 
+    /// Há algum cliente de verdade (o próprio servidor não conta).
     pub fn has_clients(&self) -> bool {
-        !self.clients.is_empty()
+        self.clients.iter().any(|c| c.id != LOCAL)
+    }
+
+    /// Põe o próprio servidor no mapa (com a tela dele), para digitar nele.
+    pub fn set_local(&mut self, name: &str, screen: Rect) {
+        self.clients.retain(|s| s.id != LOCAL);
+        self.clients.push(Slot {
+            id: LOCAL,
+            name: name.to_owned(),
+            screen,
+            rank: usize::MAX,
+            at: (0, 0),
+        });
+        self.relayout();
     }
 
     /// Os clientes conectados e onde estão na área (nome, retângulo).
@@ -151,9 +173,22 @@ impl Hub {
         }
         let mut x = right.unwrap_or(0);
         for s in &mut self.clients {
-            if !self.fixed.contains_key(&s.name) {
+            if s.id != LOCAL && !self.fixed.contains_key(&s.name) {
                 s.at = (x, 0);
                 x += s.screen.width as i32;
+            }
+        }
+        // O próprio servidor, sem posição gravada: à esquerda de todos.
+        let left = self
+            .clients
+            .iter()
+            .filter(|s| s.id != LOCAL)
+            .map(|s| s.at.0)
+            .min()
+            .unwrap_or(0);
+        for s in &mut self.clients {
+            if s.id == LOCAL && !self.fixed.contains_key(&s.name) {
+                s.at = (left - s.screen.width as i32, 0);
             }
         }
     }
@@ -204,9 +239,14 @@ impl Hub {
                 self.relayout();
                 self.keys.retain(|_, c| *c != id);
                 self.buttons.retain(|_, c| *c != id);
-                if self.active == Some(id) {
+                if self.active == Some(id) || !self.has_clients() {
+                    // Saindo do próprio servidor: solta as teclas do teclado virtual.
+                    let was_local = self.active == Some(LOCAL);
                     self.active = None;
-                    if let Some(next) = self.clients.first().map(|s| s.id) {
+                    if was_local && !self.has_clients() {
+                        return vec![(LOCAL, Msg::Leave)];
+                    }
+                    if let Some(next) = self.clients.iter().find(|s| s.id != LOCAL).map(|s| s.id) {
                         return self.enter_center(next);
                     }
                 }
@@ -244,7 +284,20 @@ impl Hub {
     /// repete sozinho).
     pub fn key(&mut self, code: u32, value: i32) -> Out {
         if value == 2 {
-            return Vec::new();
+            // Os clientes repetem sozinhos; o terminal do próprio servidor (teclado virtual)
+            // recebe a repetição do teclado físico.
+            return match self.active {
+                Some(LOCAL) if self.keys.get(&code) == Some(&LOCAL) => {
+                    vec![(
+                        LOCAL,
+                        Msg::Key {
+                            code,
+                            pressed: true,
+                        },
+                    )]
+                }
+                _ => Vec::new(),
+            };
         }
         let pressed = value == 1;
         if code == self.switch_key {
@@ -576,5 +629,54 @@ mod tests {
         h.set_client(3, Some(("outro", SCREEN)));
         h.set_client(A, Some(("Esquerda", SCREEN)));
         assert_eq!(h.ids(), vec![A, B, 3]);
+    }
+
+    #[test]
+    fn servidor_a_esquerda_recebe_teclas_e_repeticao() {
+        let mut h = hub();
+        h.set_local("dell", SCREEN);
+        // Sem posição: à esquerda de A. Da borda esquerda de A entra no servidor.
+        for _ in 0..1000 {
+            if h.active() == Some(LOCAL) {
+                break;
+            }
+            h.motion(-1.0, 0.0);
+        }
+        assert_eq!(h.active(), Some(LOCAL));
+        assert_eq!(
+            h.key(KEY_A, 1),
+            vec![(
+                LOCAL,
+                Msg::Key {
+                    code: KEY_A,
+                    pressed: true
+                }
+            )]
+        );
+        assert_eq!(
+            h.key(KEY_A, 2),
+            vec![(
+                LOCAL,
+                Msg::Key {
+                    code: KEY_A,
+                    pressed: true
+                }
+            )]
+        );
+        assert_eq!(
+            h.key(KEY_A, 0),
+            vec![(
+                LOCAL,
+                Msg::Key {
+                    code: KEY_A,
+                    pressed: false
+                }
+            )]
+        );
+        // O próprio servidor não conta como cliente (nem para o clipboard).
+        assert!(!h.ids().contains(&LOCAL));
+        h.set_client(A, None);
+        h.set_client(B, None);
+        assert!(!h.has_clients());
     }
 }

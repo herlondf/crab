@@ -15,7 +15,8 @@ pub const VERSION: u16 = 1;
 /// 3: também a tela (miniatura e tela cheia, `ScreenShare` e companhia).
 /// 4: também o som e o microfone (`AudioOpen`, `Audio`).
 /// 5: a disposição do servidor sem tela editável pelos clientes (`LayoutWanted` e companhia).
-pub const FEATURES: u16 = 5;
+/// 6: movimento do mouse por UDP (`UdpWanted`, `UdpSetup`; ver `udp.rs`).
+pub const FEATURES: u16 = 6;
 /// Versão do `Welcome` a partir da qual o servidor entende arquivos.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // usado pelo cliente
 pub const FILES_SINCE: u16 = 2;
@@ -28,6 +29,9 @@ pub const AUDIO_SINCE: u16 = 4;
 /// Versão do `Welcome` a partir da qual o servidor entende `LayoutWanted` e `SetLayout`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const LAYOUT_SINCE: u16 = 5;
+/// Versão do `Welcome` a partir da qual o servidor manda o movimento do mouse por UDP.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub const UDP_SINCE: u16 = 6;
 
 /// A disposição do servidor sem tela: os computadores numa área só, como os monitores nas
 /// configurações de tela do sistema.
@@ -231,6 +235,16 @@ pub enum Msg {
     /// Servidor, na conexão de áudio: aqui não tem som nem microfone (o cliente não tenta de
     /// novo nesta sessão).
     AudioUnavailable,
+
+    // ---- Movimento do mouse por UDP (só entre lados com `FEATURES` >= 6; ver `udp.rs`)
+    /// Cliente: quer o movimento do mouse por UDP.
+    UdpWanted,
+    /// Servidor: a porta UDP, a chave desta sessão e o número dela.
+    UdpSetup {
+        port: u16,
+        key: Vec<u8>,
+        token: u64,
+    },
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &Msg) -> Result<()> {

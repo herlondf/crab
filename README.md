@@ -154,6 +154,10 @@ Notebook com a tampa fechada: `HandleLidSwitch=ignore` no `/etc/systemd/logind.c
   tecla de troca (`ScrollLock`), que percorre todos. Pelo terminal do servidor: `crab ordem`.
 - **Quais dispositivos**: em "Dispositivos do servidor", cada teclado e mouse ligado nele tem uma
   caixa; desmarcado, ele fica só no servidor.
+- **Digitar no próprio servidor**: ele aparece no mapa (à esquerda, por padrão); com o cursor
+  nele, as teclas vão para o terminal da tela dele (precisa da regra do udev para o `uinput`, que
+  o `crab install --servidor` explica).
+- **Mouse por UDP** (nas preferências do cliente, ligado por padrão): mais fluido no Wi-Fi.
 - **Parear** sem tela: `crab parear` (pelo SSH) mostra o código do pedido e aceita.
 - O texto copiado num cliente vai para os outros.
 

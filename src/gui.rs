@@ -1120,6 +1120,26 @@ impl App {
                     ui.label(RichText::new(note).weak());
                 }
             });
+            if let Some(udp) = &s.mouse_udp {
+                let mut on = udp.on;
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut on, "Movimento do mouse por UDP")
+                        .on_hover_text(
+                            "Mais fluido no Wi-Fi: um pacote perdido vira uma posição pulada, em vez de segurar o mouse até a retransmissão. Teclas e cliques continuam pelo TCP. Desligado, tudo vai pelo TCP. Reconecta ao mudar.",
+                        )
+                        .changed()
+                    {
+                        self.send(Cmd::SetMouseUdp(on));
+                    }
+                    let (text, color) = match (udp.on, udp.ready) {
+                        (true, true) => ("chegando por UDP", GREEN),
+                        (true, false) => ("ainda pelo TCP", GRAY),
+                        (false, _) => ("tudo pelo TCP", GRAY),
+                    };
+                    ui.label(RichText::new(text).color(color));
+                });
+            }
             if let Some(share) = &s.share_audio {
                 let mut on = share.on;
                 ui.horizontal(|ui| {
@@ -2092,8 +2112,21 @@ fn resources(s: &State) -> Vec<(&'static str, bool, String)> {
         ),
         _ => (false, "Desligado nas preferências.".to_owned()),
     };
+    let (udp_on, udp_tip) = match &s.mouse_udp {
+        Some(u) if u.on && u.ready => (true, "O movimento do mouse chega por UDP.".to_owned()),
+        Some(u) if u.on => (
+            false,
+            "Pedido nas preferências, mas o servidor ainda não manda por UDP (versão antiga?)."
+                .to_owned(),
+        ),
+        _ => (
+            false,
+            "Desligado nas preferências: tudo pelo TCP.".to_owned(),
+        ),
+    };
     vec![
         ("Teclado e mouse", true, "Chegam do servidor.".to_owned()),
+        ("Mouse por UDP", udp_on, udp_tip),
         ("Clipboard", true, "O texto copiado vai e vem.".to_owned()),
         (
             "Arquivos",

@@ -201,6 +201,7 @@ mod tests {
                 server_layout: None,
                 focus_here: None,
                 server_audio: None,
+                mouse_udp: None,
             }
         }
 
